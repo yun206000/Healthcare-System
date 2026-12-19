@@ -78,6 +78,13 @@ class SlotSetting(StrEnum):  # doctor_availability / doctor_slot .setting (ADM-0
 
 
 # The one place that decides what a home visit is; every service and repository uses these two.
+class TimeWindow(StrEnum):  # appointment.time_window (team update 2026-12-20)
+    """Patients book a window, the same for every doctor: morning 08:30-12:00, afternoon 13:30-17:00."""
+
+    morning = "morning"
+    afternoon = "afternoon"
+
+
 def is_home_visit(modality: Modality | str) -> bool:
     """A home care visit (`Offline`): it needs a patrol car, a `home_visit` slot and a patient in the
     doctor's area. `Hospital` and `Remote` need none of these."""

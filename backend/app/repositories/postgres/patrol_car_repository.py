@@ -106,7 +106,11 @@ class PatrolCarRepository(PostgresRepository):
         required_equipment_type: str | None, *, excluded_appointment_id: int | None = None,
         patrol_car_id: int | None = None,
     ) -> list[Row]:
-        """Validate graph candidates against current resource commitments and rank by distance."""
+        """Validate graph candidates against current resource commitments and rank by distance.
+
+        Team update 2026-12-20: a car visits several patients in one time window. Bookings in a window slot of
+        the doctor riding in the car then (and their route stops) do not make the car busy: the window's
+        capacity limits them. Other bookings, open emergency stops and the car's own unavailability do."""
         if schedule_ids == [] or local_start.date() != local_end.date():
             return []
         return self.session.execute(
@@ -159,6 +163,10 @@ class PatrolCarRepository(PostgresRepository):
                       WHERE booking.patrol_car_id = p.patrol_car_id AND booking.status IN ('requested', 'confirmed')
                         AND booking.appointment_id IS DISTINCT FROM CAST(:excluded_appointment_id AS bigint)
                         AND booking.scheduled_start < :ends_at AND booking.scheduled_end > :starts_at
+                        AND NOT EXISTS (SELECT 1 FROM doctor_slot AS window_slot
+                                         WHERE window_slot.slot_id = booking.slot_id
+                                           AND window_slot.patrol_car_id = p.patrol_car_id
+                                           AND window_slot.setting = 'home_visit')
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM route AS planned
@@ -169,6 +177,11 @@ class PatrolCarRepository(PostgresRepository):
                         AND (stop.appointment_id IS NULL
                              OR stop.appointment_id IS DISTINCT FROM CAST(:excluded_appointment_id AS bigint))
                         AND stop.arrived_at IS NULL AND stop.reachable
+                        AND (stop.appointment_id IS NOT NULL OR stop.alert_id IS NOT NULL)   -- not the depot
+                        AND NOT EXISTS (SELECT 1 FROM doctor_slot AS window_slot
+                                         WHERE window_slot.slot_id = booking.slot_id
+                                           AND window_slot.patrol_car_id = p.patrol_car_id
+                                           AND window_slot.setting = 'home_visit')
                         AND (booking.appointment_id IS NULL OR booking.status IN ('requested', 'confirmed'))
                         AND (alert.alert_id IS NULL OR alert.status IN ('open', 'dispatched'))
                         AND (

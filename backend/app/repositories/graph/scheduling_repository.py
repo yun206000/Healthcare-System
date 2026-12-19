@@ -6,6 +6,10 @@ All queries run in READ transactions (`app.core.graph.read_session`).
 GFR-007 (FR v4): every request needs a slot in the setting of its modality (`home_visit` for home
 visits, `hospital` for remote diagnosis; slots without a setting are v2 data and fit both). Only a
 home visit also needs a doctor who practises in the patient's area.
+
+Team update 2026-12-20: a regular TimeSlot is a whole time window shared by up to 10 hospital + remote
+appointments or 5 home visits, so a slot stays a candidate while places are left. PostgreSQL re-checks
+the same rule when booking (GFR-009, GFR-011).
 """
 
 from datetime import datetime
@@ -14,6 +18,7 @@ from typing import Any
 from neo4j import Driver
 
 from app.core.graph import read_session
+from app.core.timewindows import HOME_VISIT_CAPACITY, HOSPITAL_CAPACITY
 from app.schemas.enums import slot_setting
 
 
@@ -51,16 +56,17 @@ DOCTOR_CANDIDATES = DOCTOR_SLOT_SCOPE + """
       MATCH (a:Appointment)-[:`WITH`]->(d)
       WHERE a.status IN ['requested', 'confirmed']
         AND ($excluded_appointment_id IS NULL OR a.appointment_id <> $excluded_appointment_id)
+        AND NOT (a)-[:USES]->(s)
         AND CASE WHEN a.scheduled_start IS NOT NULL AND a.scheduled_end IS NOT NULL THEN
             datetime({datetime: a.scheduled_start, timezone: 'UTC'}) < ends_at
             AND datetime({datetime: a.scheduled_end, timezone: 'UTC'}) > starts_at
         END
   }
-  AND NOT EXISTS {
+  AND COUNT {
       MATCH (a:Appointment)-[:USES]->(s)
-      WHERE a.status IN ['requested', 'confirmed']
+      WHERE a.status IN ['requested', 'confirmed', 'done']
         AND ($excluded_appointment_id IS NULL OR a.appointment_id <> $excluded_appointment_id)
-  }
+  } < CASE WHEN s.setting = 'home_visit' THEN __HOME_CAP__ ELSE __HOSP_CAP__ END
   AND NOT EXISTS {
       MATCH (a:Appointment)-[:FOR]->(p)
       WHERE a.status IN ['requested', 'confirmed']
@@ -86,6 +92,9 @@ RETURN {doctor_id: d.doctor_id, full_name: d.full_name, specialty_code: sp.speci
         is_free: true} AS slot,
        fits_requested_window, previous_doctor
 """
+
+DOCTOR_CANDIDATES = DOCTOR_CANDIDATES.replace("__HOME_CAP__", str(HOME_VISIT_CAPACITY)).replace(
+    "__HOSP_CAP__", str(HOSPITAL_CAPACITY))
 
 PROJECTED_DOCTOR_KEYS = DOCTOR_SLOT_SCOPE + """
 OPTIONAL MATCH (d)-[treated:TREATED]->(p)

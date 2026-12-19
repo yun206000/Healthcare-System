@@ -117,7 +117,9 @@ class SchedulingService:
         for row in rows:
             candidate = DoctorCandidate(rank=len(candidates) + 1, **row)
             slot = candidate.slot
-            if slot.starts_at <= now:  # never suggest a slot that has already started
+            # home visits: never a window that has started (its route is running); hospital and remote:
+            # a window that has not ended yet (they join the end of its queue). Team update 2026-12-20.
+            if (slot.starts_at if home_visit else slot.ends_at) <= now:
                 continue
             current = free_slots.get(slot.slot_id)
             if current is not None and (slot.doctor_id, slot.starts_at, slot.ends_at) == (

@@ -2,8 +2,10 @@
 
 Requirements: GFR-011, GFR-009, ADM-001, SD-003
 
-Booking relies on the EXCLUDE constraints (doctor and car time ranges); map the
-exclusion_violation (SQLSTATE 23P01) to 409 `booking_conflict`.
+Team update 2026-12-20: a booking holds a time window (one regular doctor slot), shared by up to
+10 hospital + remote appointments or 5 home visits. The database limits each window and keeps the
+queue numbers (`check_window_capacity`, `renumber_window_queue` triggers); a full window raises
+SQLSTATE P0001, which `database_errors` turns into 409.
 """
 
 from collections.abc import Collection, Mapping
@@ -22,13 +24,31 @@ SELECT a.appointment_id, a.patient_id, a.doctor_id, a.patrol_car_id, a.location_
        a.modality, a.scheduled_start, a.scheduled_end, a.triage_level, a.status, a.updated_at,
        a.scheduled_end >= now() AS not_ended,  -- RD-008: uploads only until the appointment ends
        to_jsonb(a) ->> 'video_link' AS video_link,  -- NULL until the column exists (v2 before the video-link migration)
-       d.full_name AS doctor_name, d.specialty_code,
+       a.time_window, a.queue_number,
+       -- "Now serving": the lowest number still waiting in the same doctor's window (same queue kind)
+       (SELECT min(w.queue_number) FROM appointment w
+         WHERE w.doctor_id = a.doctor_id AND w.time_window = a.time_window
+           AND (w.scheduled_start AT TIME ZONE 'Asia/Taipei')::date = (a.scheduled_start AT TIME ZONE 'Asia/Taipei')::date
+           AND (w.modality = 'Offline') = (a.modality = 'Offline')
+           AND w.status IN ('requested', 'confirmed') AND w.queue_number IS NOT NULL) AS now_serving,
+       -- home visits: the planned arrival on the car's active route (the same ETA as the live map)
+       (SELECT rs.eta FROM route_stop rs JOIN route r ON r.route_id = rs.route_id AND r.is_active
+         WHERE rs.appointment_id = a.appointment_id AND rs.reachable
+         ORDER BY r.route_id DESC LIMIT 1) AS eta,
+       EXISTS (SELECT 1 FROM diagnosis dg WHERE dg.appointment_id = a.appointment_id) AS has_diagnosis,
+       d.full_name AS doctor_name, d.specialty_code, sp.name AS specialty_name,
        c.plate_number, c.status AS car_status,
        l.address, l.location_type, ST_AsGeoJSON(l.geom)::json AS geometry, l.updated_at AS location_updated_at
   FROM appointment a
   JOIN doctor d ON d.doctor_id = a.doctor_id
+  JOIN specialty sp ON sp.specialty_code = d.specialty_code
   JOIN location l ON l.location_id = a.location_id
   LEFT JOIN patrol_car c ON c.patrol_car_id = a.patrol_car_id"""
+
+# Doctor "Today" and patient pages: by day, then morning before afternoon, then queue number
+QUEUE_ORDER = """(a.scheduled_start AT TIME ZONE 'Asia/Taipei')::date,
+       CASE a.time_window WHEN 'morning' THEN 0 WHEN 'afternoon' THEN 1 ELSE 2 END,
+       a.queue_number NULLS LAST, a.scheduled_start, a.appointment_id"""
 
 ACTIVE = "('requested', 'confirmed')"   # statuses that hold the doctor's and the car's time
 
@@ -116,8 +136,11 @@ class AppointmentRepository(PostgresRepository):
         offset: int,
         *,
         crew_member_id: int | None = None,
+        hide_cancelled: bool = False,
     ) -> tuple[list[Row], int]:
         where, params = [], {}
+        if hide_cancelled:   # e.g. the New diagnosis tab: no cancelled or replaced bookings
+            where.append("a.status NOT IN ('cancelled', 'rescheduled')")
         if crew_member_id is not None:
             where.append("""EXISTS (
                 SELECT 1 FROM car_crew_assignment AS shift
@@ -141,7 +164,7 @@ class AppointmentRepository(PostgresRepository):
                 where.append(f"{column} = :{key}")
                 params[key] = value
         return fetch_page(
-            self.session, APPOINTMENT_SELECT, where, params, "a.scheduled_start, a.appointment_id", limit, offset
+            self.session, APPOINTMENT_SELECT, where, params, QUEUE_ORDER, limit, offset
         )
 
     def insert(self, values: Mapping[str, Any]) -> int:
@@ -185,7 +208,7 @@ class AppointmentRepository(PostgresRepository):
     ) -> list[Row]:
         """Home visits to plan (SD-003): the car's active appointments that day inside the area,
         or exactly `ids` if given. Columns: appointment_id, location_id, lon, lat, scheduled_start, scheduled_end,
-        triage_level (RT-007 orders by urgency), doctor_id, patient_id, slot_id."""
+        triage_level (RT-007 orders by urgency), doctor_id, patient_id, slot_id, time_window, status."""
         if ids:
             where, params = "a.appointment_id = ANY(CAST(:ids AS int[]))", {"ids": ids}
         else:
@@ -199,7 +222,8 @@ class AppointmentRepository(PostgresRepository):
             self.session.execute(
                 text(
                     "SELECT a.appointment_id, a.location_id, ST_X(l.geom) AS lon, ST_Y(l.geom) AS lat, "
-                    "       a.scheduled_start, a.scheduled_end, a.triage_level, a.doctor_id, a.patient_id, a.slot_id "
+                    "       a.scheduled_start, a.scheduled_end, a.triage_level, a.doctor_id, a.patient_id, a.slot_id, "
+                    "       a.time_window, a.status "
                     "  FROM appointment a JOIN location l ON l.location_id = a.location_id "
                     f" WHERE {where} ORDER BY a.scheduled_start"
                 ),
@@ -232,3 +256,30 @@ class AppointmentRepository(PostgresRepository):
                 {"area": area_id, "s": start, "e": end, "modality": Modality.offline.value},
             ).all()
         )
+
+    # ------------------------------------------------------------ queue numbers (team update 2026-12-20)
+    def window_group(self, doctor_id: int, day_start: datetime, day_end: datetime, time_window: str) -> list[Row]:
+        """The home visits of one doctor's window that keep a place in the queue (booked, confirmed, done),
+        urgent visits included. Columns: appointment_id, status, queue_number, slot_id."""
+        return list(self.session.execute(text("""
+            SELECT appointment_id, status, queue_number, slot_id FROM appointment
+             WHERE doctor_id = :d AND time_window = :w AND modality = 'Offline'
+               AND scheduled_start >= :s AND scheduled_start < :e
+               AND status IN ('requested', 'confirmed', 'done')
+             ORDER BY queue_number NULLS LAST, appointment_id
+        """), {"d": doctor_id, "w": time_window, "s": day_start, "e": day_end}).all())
+
+    def set_queue_numbers(self, numbers: Mapping[int, int | None]) -> None:
+        """Write queue numbers (home visits, from the route order). Only changed rows are updated."""
+        for appointment_id, number in numbers.items():
+            self.session.execute(text(
+                "UPDATE appointment SET queue_number = :q, updated_at = now() "
+                "WHERE appointment_id = :id AND queue_number IS DISTINCT FROM :q"
+            ), {"id": appointment_id, "q": number})
+
+    def mark_done(self, appointment_id: int) -> bool:
+        """A signed diagnosis closes its appointment: the queue moves on to the next number."""
+        return self.session.execute(text(
+            "UPDATE appointment SET status = 'done', updated_at = now() "
+            "WHERE appointment_id = :id AND status IN ('requested', 'confirmed') RETURNING appointment_id"
+        ), {"id": appointment_id}).first() is not None

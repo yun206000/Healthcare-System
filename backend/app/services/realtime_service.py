@@ -335,7 +335,13 @@ class RealtimeService:
             from_car = visit.patrol_car_id
             self._appointments.update(visit.appointment_id, {"patrol_car_id": body.to_patrol_car_id})
             if visit.slot_id is not None:
+                # the doctor moves to the receiving car for the whole time window, and so do the other home
+                # visits of that window (team update 2026-12-20: one slot = one window)
                 self._doctors.move_slot_to_car(visit.slot_id, body.to_patrol_car_id)
+                self._session.execute(text(
+                    "UPDATE appointment SET patrol_car_id = :car, updated_at = now() "
+                    "WHERE slot_id = :slot AND status IN ('requested', 'confirmed') AND patrol_car_id IS DISTINCT FROM :car"
+                ), {"slot": visit.slot_id, "car": body.to_patrol_car_id})
 
             message = {"appointment_id": visit.appointment_id, "from_patrol_car_id": from_car,
                        "to_patrol_car_id": body.to_patrol_car_id, "scheduled_start": visit.scheduled_start}

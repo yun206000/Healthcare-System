@@ -21,6 +21,7 @@ from app.core.db_errors import database_errors
 from app.core.errors import ApiError, NotFound
 from app.core.security import Principal
 from app.core.timeutils import now_in
+from app.core.timewindows import HOME_VISIT_MINUTES
 from app.repositories.postgres.patrol_car_repository import PatrolCarRepository
 from app.repositories.postgres.route_repository import RouteRepository
 from app.schemas.enums import Role
@@ -64,7 +65,8 @@ class FleetService:
         return list(self._session.execute(text(f"""
             SELECT s.stop_seq, s.eta, s.arrived_at, ST_X(l.geom) AS lon, ST_Y(l.geom) AS lat,
                    CASE WHEN r.geom IS NULL THEN 0 ELSE ST_LineLocatePoint(r.geom, l.geom) END AS at,
-                   CASE WHEN s.appointment_id IS NOT NULL THEN extract(epoch FROM a.scheduled_end - a.scheduled_start) / 60
+                   CASE WHEN s.appointment_id IS NOT NULL AND a.slot_id IS NOT NULL THEN {HOME_VISIT_MINUTES}   -- a booked visit (window)
+                        WHEN s.appointment_id IS NOT NULL THEN extract(epoch FROM a.scheduled_end - a.scheduled_start) / 60
                         WHEN s.alert_id IS NOT NULL THEN coalesce(
                             (SELECT extract(epoch FROM u.scheduled_end - u.scheduled_start) / 60
                                FROM emergency_alert e JOIN appointment u ON u.appointment_id = e.appointment_id

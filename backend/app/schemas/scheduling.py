@@ -7,7 +7,7 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from app.schemas.briefs import CrewBrief, DoctorBrief, PatrolCarBrief
 from app.schemas.common import ApiModel, ApiRequest, Id, PageQuery, QueryModel
-from app.schemas.enums import AppointmentStatus, CareRequestStatus, Modality, SlotSetting, SlotType, UrgencyLevel
+from app.schemas.enums import AppointmentStatus, CareRequestStatus, Modality, SlotSetting, SlotType, TimeWindow, UrgencyLevel
 from app.schemas.spatial import LocationRead
 
 
@@ -71,7 +71,10 @@ class SlotRead(ApiModel):
     slot_type: SlotType
     setting: SlotSetting | None = Field(default=None, description="hospital or home_visit; None: v2 data, either setting.")
     patrol_car_id: int | None = Field(default=None, description="The car the doctor rides in (home_visit slots).")
-    is_free: bool
+    is_free: bool = Field(description="A place is left in the window and the doctor is not unavailable.")
+    time_window: TimeWindow | None = Field(default=None, description="Regular slots: the window the slot is.")
+    capacity: int | None = Field(default=None, description="Places in the window: 10 hospital + remote, 5 home visits.")
+    booked: int | None = Field(default=None, description="Places taken (booked, confirmed or done).")
 
 
 class SlotFilter(QueryModel):
@@ -186,6 +189,16 @@ class AppointmentRead(ApiModel):
     triage_level: UrgencyLevel | None = None
     status: AppointmentStatus
     updated_at: AwareDatetime
+    time_window: TimeWindow | None = Field(
+        default=None, description="The booked window (morning 08:30-12:00, afternoon 13:30-17:00); scheduled_start/end are its times.")
+    queue_number: int | None = Field(
+        default=None, description="Place in the doctor's queue for this window. Hospital and remote: booking order. "
+                                  "Home visits: route order, None until the route is planned (show only the window).")
+    now_serving: int | None = Field(
+        default=None, description="The current number of the same doctor's window (lowest number still waiting).")
+    eta: AwareDatetime | None = Field(
+        default=None, description="Home visits: planned arrival on the car's active route (same as the live map).")
+    has_diagnosis: bool = Field(default=False, description="A diagnosis exists for this appointment (New diagnosis disabled).")
 
 
 class CrewAppointmentRead(ApiModel):
@@ -207,3 +220,4 @@ class AppointmentFilter(PageQuery):
     patrol_car_id: Id | None = None
     modality: Modality | None = None
     status: AppointmentStatus | None = None
+    hide_cancelled: bool = Field(default=False, description="Leave out cancelled and rescheduled bookings (New diagnosis tab).")
