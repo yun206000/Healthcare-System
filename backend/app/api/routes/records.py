@@ -71,7 +71,8 @@ def list_expiring_records(
     query: Annotated[ExpiringRecordQuery, Query()],
     service: Annotated[RecordsService, Depends(get_records_service)],
 ) -> list[ExpiringRecord]:
-    """Diagnosis records and evidence files whose retention ends within N days (default 30). (DM-002, DM-001)"""
+    """Diagnosis records and evidence files whose retention ends within N days (default 30), plus those already
+    past it and not destroyed yet (`include_expired=false` leaves them out). (DM-002, DM-001, DM-003)"""
     return service.list_expiring_records(query)
 
 

@@ -80,8 +80,11 @@ class RecordsService:
         return RetentionRuleRead.model_validate(row)
 
     def list_expiring_records(self, query: ExpiringRecordQuery) -> list[ExpiringRecord]:
-        """DM-002: diagnoses and evidence files whose retention ends within N days, read-only."""
-        rows = RetentionRepository(self._session).expiring_within(query.within_days)
+        """DM-002: diagnoses and evidence files whose retention ends within N days, read-only.
+
+        With `include_expired` (default) also those past their retention date and not yet destroyed,
+        however long ago it ended, so the custodian can request and approve their removal (DM-003)."""
+        rows = RetentionRepository(self._session).expiring_within(query.within_days, query.include_expired)
         records = [ExpiringRecord.model_validate(row) for row in rows]
         if query.record_type is not None:
             records = [record for record in records if record.record_type == query.record_type]

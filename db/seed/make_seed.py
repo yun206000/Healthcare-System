@@ -88,12 +88,12 @@ ZONES = {
     'X': dict(patrol=3, practice=6, district='Xiangshan', box=(120.928, 24.765, 120.958, 24.795), cars=[5, 6]),
 }
 SPECIALTIES = [
-    ('FM', 'Family medicine', None), ('GER', 'Geriatrics', None), ('CARD', 'Cardiology', 'ecg'),
+    ('GEN', 'General', None), ('GER', 'Geriatrics', None), ('CARD', 'Cardiology', 'ecg'),
     ('RESP', 'Pulmonology', 'oxygen'), ('WOUND', 'Wound care', 'wound_kit'), ('PALL', 'Palliative care', 'infusion_pump'),
 ]
 SPEC_EQ = {c: e for c, _, e in SPECIALTIES}
 CONDITIONS = {
-    'FM': [('I10', 'Essential hypertension'), ('E11.9', 'Type 2 diabetes mellitus'),
+    'GEN': [('I10', 'Essential hypertension'), ('E11.9', 'Type 2 diabetes mellitus'),
            ('J06.9', 'Acute upper respiratory infection'), ('K59.0', 'Constipation')],
     'GER': [('F03', 'Dementia, unspecified'), ('M81.0', 'Age-related osteoporosis'), ('R26.8', 'Gait abnormality')],
     'CARD': [('I50.9', 'Heart failure'), ('I48.9', 'Atrial fibrillation'), ('I25.1', 'Coronary artery disease')],
@@ -102,7 +102,7 @@ CONDITIONS = {
     'PALL': [('C34.9', 'Lung cancer, palliative care'), ('C18.9', 'Colon cancer, palliative care'), ('R52', 'Chronic pain')],
 }
 DRUGS = {
-    'FM': [('Amlodipine', '5 mg', 'once daily'), ('Metformin', '500 mg', 'twice daily'), ('Acetaminophen', '500 mg', 'every 6 h as needed')],
+    'GEN': [('Amlodipine', '5 mg', 'once daily'), ('Metformin', '500 mg', 'twice daily'), ('Acetaminophen', '500 mg', 'every 6 h as needed')],
     'GER': [('Donepezil', '5 mg', 'once nightly'), ('Calcium carbonate', '600 mg', 'twice daily'), ('Vitamin D3', '1000 IU', 'once daily')],
     'CARD': [('Furosemide', '40 mg', 'once daily'), ('Apixaban', '5 mg', 'twice daily'), ('Bisoprolol', '2.5 mg', 'once daily')],
     'RESP': [('Tiotropium inhaler', '18 mcg', 'once daily'), ('Amoxicillin', '500 mg', 'three times daily'), ('Salbutamol inhaler', '100 mcg', 'as needed')],
@@ -186,8 +186,8 @@ depot = {z: add_location('depot', *rand_point(ZONES[z]['box']), f"Home-care depo
 hospital_location = add_location('clinic', 120.9640, 24.8160, f"{HOSPITAL}, Synthetic address, North District, Hsinchu City")
 clinic_rows = [dict(clinic_id=1, name=HOSPITAL, phone='03-5123456', location_id=hospital_location)]
 
-# doctors: per zone FM + 3 others; schedule type A or B (hospital-only doctors: H); 5 days a week (DAYS_OFF below)
-DOC_SPECS = {'N': ['FM', 'GER', 'CARD', 'RESP'], 'E': ['FM', 'CARD', 'WOUND', 'PALL'], 'X': ['FM', 'GER', 'RESP', 'WOUND']}
+# doctors: per zone GEN + 3 others; schedule type A or B (hospital-only doctors: H); 5 days a week (DAYS_OFF below)
+DOC_SPECS = {'N': ['GEN', 'GER', 'CARD', 'RESP'], 'E': ['GEN', 'CARD', 'WOUND', 'PALL'], 'X': ['GEN', 'GER', 'RESP', 'WOUND']}
 # Doctor-car pairing (FR v4, ADM-002): each doctor has a morning and an afternoon block every day.
 # In a home-visit block the doctor rides in the named car; the other block is at the hospital
 # (hospital appointments and remote calls). A car carries at most one doctor at a time.
@@ -195,9 +195,9 @@ DOC_SPECS = {'N': ['FM', 'GER', 'CARD', 'RESP'], 'E': ['FM', 'CARD', 'WOUND', 'P
 # is a standby car in the afternoon (RT-010 can move car A's visits to it; GFR-013 needs a doctor
 # assigned when it is dispatched). The fourth doctor of a zone works at the hospital only.
 # doctor_id -> (block, car): block 0 = morning, 1 = afternoon
-HOME_BLOCK = {1: (0, 1), 2: (0, 2), 4: (1, 1),       # North: car 1 = FM am + RESP pm, car 2 = GER am; CARD hospital only
-              5: (0, 3), 7: (0, 4), 8: (1, 3),       # East: car 3 = FM am + PALL pm, car 4 = WOUND am; CARD hospital only
-              9: (0, 5), 11: (0, 6), 12: (1, 5)}     # Xiangshan: car 5 = FM am + WOUND pm, car 6 = RESP am; GER hospital only
+HOME_BLOCK = {1: (0, 1), 2: (0, 2), 4: (1, 1),       # North: car 1 = GEN am + RESP pm, car 2 = GER am; CARD hospital only
+              5: (0, 3), 7: (0, 4), 8: (1, 3),       # East: car 3 = GEN am + PALL pm, car 4 = WOUND am; CARD hospital only
+              9: (0, 5), 11: (0, 6), 12: (1, 5)}     # Xiangshan: car 5 = GEN am + WOUND pm, car 6 = RESP am; GER hospital only
 TIMES_A = [(540, 720), (840, 1020)]   # 09:00-12:00, 14:00-17:00
 TIMES_B = [(510, 690), (810, 990)]   # 08:30-11:30, 13:30-16:30
 doctors = []
@@ -213,7 +213,7 @@ for z in 'NEX':
 # the week starts that day. Each doctor keeps one morning and one afternoon block (TIMES_A / TIMES_B, hospital-
 # only doctors TIMES_H); SESSIONS says which of them they work on each day. A doctor's home-visit block is in
 # the car named in HOME_BLOCK; a shuttle takes the doctor to that car's depot (no hospital stop in the route).
-# - Family Medicine works 5 days, the weekend included (open clinic days), in two teams per zone: doctors 1, 5, 9
+# - General works 5 days, the weekend included (open clinic days), in two teams per zone: doctors 1, 5, 9
 #   (home visits mornings, hospital afternoons) Mon-Thu + Sat; doctors 13, 14, 15 (hospital mornings, home visits
 #   afternoons) Mon-Wed, Fri + Sun. Mon-Wed both teams work, so every service is open morning and afternoon.
 # - Specialists work 3 or 4 sessions a week. Home visits fall on Monday and Tuesday (today's and tomorrow's demo
@@ -242,7 +242,7 @@ SESSIONS = {
     16: {}, 17: {}, 18: {},
 }
 # More doctors, fixed values (no random draws), so the names and ids of everyone else stay the same.
-# 13-15: the second Family Medicine team; they ride car 7 (new, North), car 4 and car 6 in the afternoon, so
+# 13-15: the second General team; they ride car 7 (new, North), car 4 and car 6 in the afternoon, so
 # car 2 stays free in the afternoon as the North standby car (RT-010). 16-18: the night on-call team.
 EXTRA_CAR = 7
 EXTRA_DOCS = []
@@ -250,7 +250,7 @@ for did, z, nm, times, home in [(13, 'N', 'Su Yating', TIMES_B, (1, EXTRA_CAR)),
                                 (15, 'X', 'Zhou Meiling', TIMES_B, (1, 6)),
                                 (16, 'N', 'Luo Jianguo', TIMES_H, None), (17, 'N', 'Gao Shuhua', TIMES_H, None),
                                 (18, 'N', 'Lai Zongxian', TIMES_H, None)]:
-    EXTRA_DOCS.append(dict(doctor_id=did, full_name=nm, license_no=f'SYN-DOC-{did:04d}', specialty_code='FM',
+    EXTRA_DOCS.append(dict(doctor_id=did, full_name=nm, license_no=f'SYN-DOC-{did:04d}', specialty_code='GEN',
                            phone=f'0912-{did:03d}-{did:03d}', email=f'dr{did:02d}@example.com', clinic_id=1,
                            practice_area_id=ZONES[z]['practice'], zone=z, times=times))
     if home: HOME_BLOCK[did] = home
@@ -294,7 +294,7 @@ MINORS = {7: '2018-05-14', 20: '2014-09-02', 33: '2010-03-21'}
 for pid in range(1, 41):
     z = 'N' if pid <= 14 else 'E' if pid <= 28 else 'X'
     specs = DOC_SPECS[z]
-    need = 'FM' if pid in MINORS else R.choices(specs, weights=[4, 2, 2, 2])[0]
+    need = 'GEN' if pid in MINORS else R.choices(specs, weights=[4, 2, 2, 2])[0]
     if pid in MINORS:
         bd = MINORS[pid]
     elif pid % 9 == 0:
@@ -463,10 +463,10 @@ def book(pid, day, modality, status, car=None, triage=None, avoid_cars=()):
     if modality == 'Offline':
         riders = [d for d in zone_docs if car_of[d['doctor_id']] and (car is None or car_of[d['doctor_id']] == car)
                   and car_of[d['doctor_id']] not in avoid_cars]
-        docs = [d for d in riders if d['specialty_code'] == p['need']] or [d for d in riders if d['specialty_code'] == 'FM'] or \
+        docs = [d for d in riders if d['specialty_code'] == p['need']] or [d for d in riders if d['specialty_code'] == 'GEN'] or \
                (riders if car else [])
     else:
-        docs = [d for d in zone_docs if d['specialty_code'] == p['need']] or [d for d in zone_docs if d['specialty_code'] == 'FM']
+        docs = [d for d in zone_docs if d['specialty_code'] == p['need']] or [d for d in zone_docs if d['specialty_code'] == 'GEN']
     docs = sorted(docs, key=lambda d: (d['doctor_id'] != prev_doctor.get(pid), R.random()))
     for d in docs:
         did = d['doctor_id']
@@ -517,7 +517,7 @@ def book_for_car(day, car, n, block=None):
         if got == n: break
         if (pid, day) in pat_busy: continue
         riders = [d for d in doctors if car_of[d['doctor_id']] == car and works(d['doctor_id'], day, HOME_BLOCK[d['doctor_id']][0]) and (block is None or HOME_BLOCK[d['doctor_id']][0] == block)]
-        for d in sorted(riders, key=lambda d: (d['specialty_code'] not in (P[pid]['need'], 'FM'), d['doctor_id'])):
+        for d in sorted(riders, key=lambda d: (d['specialty_code'] not in (P[pid]['need'], 'GEN'), d['doctor_id'])):
             times = [t for t in day_grid(d['doctor_id'], day, True) if (d['doctor_id'], day, t) not in doc_busy and car_ok(car, day, t, P[pid]['need'])]
             if times:
                 new_appointment(pid, d['doctor_id'], car, day, times[0], 'Offline', 'confirmed'); got += 1   # earliest free time, so every planned visit fits
@@ -586,7 +586,7 @@ def pick(zone, need, taken):
 
 
 open_requests, _taken = [], set()
-for k, (zone, need, modality) in enumerate([('N', 'FM', 'Offline'), ('E', 'WOUND', 'Offline'), ('N', 'CARD', 'Remote'),
+for k, (zone, need, modality) in enumerate([('N', 'GEN', 'Offline'), ('E', 'WOUND', 'Offline'), ('N', 'CARD', 'Remote'),
                                              ('E', 'CARD', 'Hospital'), ('X', 'RESP', 'Offline')]):
     pid = pick(zone, need, _taken); _taken.add(pid)
     open_requests.append(add_request(pid, (3, 4, 7, 8, 10)[k], 540, 1020, modality, 'open', need, -1))   # days the needed doctor works
@@ -735,6 +735,10 @@ _more_old = [p for p in adults if p not in old_patients][:2]
 expired2 = add_diagnosis(_more_old[0], prev_doctor.get(_more_old[0], 1), None, 'Offline', T(-YEARS7 - 120, 600), status='past')
 expired3 = add_diagnosis(_more_old[1], prev_doctor.get(_more_old[1], 1), None, 'Remote', T(-YEARS7 - 400, 660), status='past')
 child_kept = add_diagnosis(33, prev_doctor.get(33, 1), None, 'Offline', T(-9 * 365, 600), status='past')
+# Records whose keeping period ended only recently: 7, 30 and 90 days ago (DM-003: removable now).
+_recent_old = [p for p in adults if p not in old_patients and p not in _more_old][:3]
+recently_expired = [add_diagnosis(pid_, prev_doctor.get(pid_, 1), None, mod_, T(-YEARS7 - days_, 600 + 30 * k_), status='past')
+                    for k_, (pid_, days_, mod_) in enumerate(zip(_recent_old, (7, 30, 90), ('Offline', 'Remote', 'Offline')))]
 for d in diagnoses:
     if d['status'] == 'past':
         updates.append(dict(diagnosis_id=d['diagnosis_id'], updated_by=doc_user[d['doctor_id']], changed_at=S(f"least({d['diagnosed_at']} + interval '{R.randint(20, 60)} days', now() - interval '1 day')"),
@@ -770,7 +774,8 @@ for a in upcoming[:4]:
                                         captured=NOW(f"- interval '{R.randint(2, 30)} hours'"), pid=a['patient_id']))
 old_img_expired = add_evidence(diag=expired['diagnosis_id'], uploader=doc_user[expired['doctor_id']], captured=expired['diagnosed_at'], pid=expired['patient_id'])
 add_evidence(diag=expiring['diagnosis_id'], uploader=doc_user[expiring['doctor_id']], captured=expiring['diagnosed_at'], pid=expiring['patient_id'])
-for d_, kinds in ((expired2, ('image', 'video')), (expired3, ('video',)), (child_kept, ('image',))):
+for d_, kinds in ((expired2, ('image', 'video')), (expired3, ('video',)), (child_kept, ('image',)),
+                  (recently_expired[0], ('image',)), (recently_expired[1], ('video',)), (recently_expired[2], ('image', 'video'))):
     for k_ in kinds:
         add_evidence(diag=d_['diagnosis_id'], uploader=doc_user[d_['doctor_id']], ftype=k_, captured=d_['diagnosed_at'], pid=d_['patient_id'])
 
@@ -812,7 +817,8 @@ for p in patients:
 # access log (RD-009)
 access = []
 for d in diagnoses:
-    if d['diagnosis_id'] in (expiring['diagnosis_id'], expired['diagnosis_id'], expired2['diagnosis_id'], expired3['diagnosis_id'], child_kept['diagnosis_id']) or R.random() < 0.6:
+    if d['diagnosis_id'] in (expiring['diagnosis_id'], expired['diagnosis_id'], expired2['diagnosis_id'], expired3['diagnosis_id'], child_kept['diagnosis_id'],
+                             *[r['diagnosis_id'] for r in recently_expired]) or R.random() < 0.6:
         at = d['diagnosed_at']
         access.append(dict(user_id=doc_user[d['doctor_id']], diagnosis_id=d['diagnosis_id'], evidence_id=None, action='edit', outcome='allowed',
                            purpose_code='clinical_care', accessed_at=S(f"({at} + interval '5 minutes')"), ip_address=f'10.20.{d["doctor_id"]}.{R.randint(2, 250)}'))
@@ -1230,4 +1236,5 @@ with open(OUT, 'w', encoding='utf-8', newline='\n') as f:
     f.write('\n'.join(out))
 print(f'wrote {OUT}: {len(appointments)} appointments, {len(diagnoses)} diagnoses, sick doctor {sick_doc}, '
       f'recording consent withdrawn by patient {recording_withdrawn}; diagnoses: expiring {expiring["diagnosis_id"]}, '
-      f'expired {expired["diagnosis_id"]}, {expired2["diagnosis_id"]}, {expired3["diagnosis_id"]}, child kept {child_kept["diagnosis_id"]}')
+      f'expired {expired["diagnosis_id"]}, {expired2["diagnosis_id"]}, {expired3["diagnosis_id"]}, '
+      f'recently expired (7/30/90 days) {[r["diagnosis_id"] for r in recently_expired]}, child kept {child_kept["diagnosis_id"]}')

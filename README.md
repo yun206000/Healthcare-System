@@ -121,7 +121,7 @@ psql "$env:POSTGRES_URI" -v ON_ERROR_STOP=1 -f db/seed/seed_synthetic.sql
 * The demo data follows the final requirements (`docs/functional_requirements_v4.md`): three services at one hospital,
   **Ignis & Terra Health** (home visits `Offline`, `Hospital` appointments, `Remote` calls with a video link). Doctors
   work half-day sessions on set days (the week starts on the day the seed is loaded; demo day 12/21 is a Monday),
-  and weekends are open clinic days. Family Medicine works 5 days a week in two teams per zone with opposite
+  and weekends are open clinic days. General works 5 days a week in two teams per zone with opposite
   half-days, so a "General / not sure" visit is bookable every day; specialists work 3-5 sessions a week. A home-visit
   session names the car the doctor rides in (a shuttle takes the doctor to the car's depot); car 2 has no doctor in
   the afternoon (North standby car) and car 7 carries doctor 13 in the afternoon. The on-call team (doctors 16-18)

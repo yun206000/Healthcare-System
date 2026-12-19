@@ -1074,7 +1074,7 @@ def car_with_doctor_now(stack):
             VALUES (:c, :m, :s, :e)"""), {"c": car, "m": crew, "s": now - timedelta(hours=1), "e": now + timedelta(hours=3)})
         doctor = conn.execute(text("""
             INSERT INTO doctor (full_name, license_no, specialty_code, clinic_id)
-            VALUES ('Test Doctor', 'RT06-' || to_char(clock_timestamp(), 'HH24MISSUS'), 'FM',
+            VALUES ('Test Doctor', 'RT06-' || to_char(clock_timestamp(), 'HH24MISSUS'), 'GEN',
                     (SELECT min(clinic_id) FROM clinic)) RETURNING doctor_id""")).scalar_one()
         slot = conn.execute(text("""
             INSERT INTO doctor_slot (doctor_id, starts_at, ends_at, slot_type, setting, patrol_car_id)

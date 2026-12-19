@@ -17,7 +17,7 @@ from app.repositories.postgres.base import PostgresRepository
 class RetentionRepository(PostgresRepository):
     """Data access only: no business rules, no commits (the service owns the transaction)."""
 
-    def expiring_within(self, days: int) -> list[Row]:
+    def expiring_within(self, days: int, include_expired: bool = False) -> list[Row]:
         sql = text(
             "SELECT 'diagnosis' AS record_type, d.diagnosis_id AS record_id, d.patient_id, "
             "p.full_name AS patient_name, "
@@ -28,7 +28,8 @@ class RetentionRepository(PostgresRepository):
             "JOIN patient p ON p.patient_id = d.patient_id "
             "LEFT JOIN destruction_request dr "
             "ON dr.diagnosis_id = d.diagnosis_id AND dr.status = 'pending' "
-            "WHERE d.retention_until BETWEEN current_date AND current_date + CAST(:days AS int) "
+            "WHERE d.retention_until <= current_date + CAST(:days AS int) "
+            "AND (CAST(:expired AS boolean) OR d.retention_until >= current_date) "
             "UNION ALL "
             "SELECT 'evidence', e.evidence_id, COALESCE(d.patient_id, a.patient_id), "
             "p.full_name, e.file_type, e.retention_until, e.retention_until - current_date, "
@@ -40,10 +41,11 @@ class RetentionRepository(PostgresRepository):
             "LEFT JOIN destruction_request dr "
             "ON dr.evidence_id = e.evidence_id AND dr.status = 'pending' "
             "WHERE e.deleted_at IS NULL "
-            "AND e.retention_until BETWEEN current_date AND current_date + CAST(:days AS int) "
+            "AND e.retention_until <= current_date + CAST(:days AS int) "
+            "AND (CAST(:expired AS boolean) OR e.retention_until >= current_date) "
             "ORDER BY days_left"
         )
-        return list(self.session.execute(sql, {"days": days}).all())
+        return list(self.session.execute(sql, {"days": days, "expired": include_expired}).all())
 
     def list_rules(self) -> list[Row]:
         """ All retention rules, grouped by kind, oldest first (DM-012). """

@@ -218,7 +218,11 @@ def test_expiring_records_and_destruction(client: TestClient, world: World, db: 
     assert listed.status_code == 200, listed.text
     rows = {(row["record_type"], row["record_id"]): row for row in listed.json()}
     assert rows[("diagnosis", expiring)]["days_left"] == 10 and rows[("diagnosis", expiring)]["patient_name"] == "Patient One"
-    assert ("diagnosis", expired) not in rows  # already past: destroyable, not expiring
+    assert rows[("diagnosis", expired)]["days_left"] < 0  # already past: listed so the custodian can remove it
+    strict = client.get("/api/expiring-records", headers=world.auth("custodian"),
+                        params={"within_days": 30, "include_expired": "false"})
+    strict_ids = {(row["record_type"], row["record_id"]) for row in strict.json()}
+    assert ("diagnosis", expiring) in strict_ids and ("diagnosis", expired) not in strict_ids  # DM-002 as written
     evidence_only = client.get("/api/expiring-records", headers=world.auth("custodian"), params={"record_type": "evidence"})
     assert all(row["record_type"] == "evidence" for row in evidence_only.json())
 

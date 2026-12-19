@@ -101,7 +101,7 @@ HOSPITAL = ("east", "新竹居家醫療醫院 Hsinchu Home Care Hospital")
 DEPOTS = {"east": "東區車輛基地", "north": "西區車輛基地"}
 
 SPECIALTIES = [  # code, name, required equipment type
-    ("FM", "Family medicine 家庭醫學科", None),
+    ("GEN", "General 一般科", None),
     ("IM", "Internal medicine 內科", "bp_monitor"),
     ("PED", "Pediatrics 小兒科", "pediatric_kit"),
     ("GER", "Geriatrics 老年醫學科", "bp_monitor"),
@@ -115,12 +115,12 @@ EQUIPMENT_NAMES = {
 FULL_DAY = [("09:00", "12:00", "regular"), ("14:00", "17:00", "regular")]
 # specialty, practice area (home visits), weekly availability: [(days, start, end, slot type)]
 DOCTORS: list[tuple[str, str, list[tuple[tuple[int, ...], str, str, str]]]] = [
-    ("FM", "east_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
+    ("GEN", "east_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("IM", "east_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("PED", "citywide", [((1, 3, 5), *slot) for slot in FULL_DAY]),
     ("GER", "west_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("CARD", "citywide", [(WEEKDAYS, "09:00", "12:00", "regular"), (WEEKDAYS, "18:00", "20:00", "emergency")]),
-    ("FM", "west_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
+    ("GEN", "west_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("REHAB", "citywide", [((2, 4), *slot) for slot in FULL_DAY]),
     ("IM", "west_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("PED", "east_side", [(WEEKDAYS, "09:00", "12:00", "regular")]),
@@ -605,7 +605,7 @@ class Seeder:
         for patient in self.patients[:-1]:  # the last patient's account is deactivated
             by_area[patient.area].append(patient)
         day = self.demo_day
-        east_fm = self.doctors[0]  # FM, east side: fully booked 09:00-10:00 (GFR-009 conflict below)
+        east_fm = self.doctors[0]  # GEN, east side: fully booked 09:00-10:00 (GFR-009 conflict below)
         remote_patients = iter(by_area["east"][6:] + by_area["north"][6:])
         self.ids["remote_demo"] = []
         for clock_time in ("09:00", "09:30"):
@@ -638,11 +638,11 @@ class Seeder:
         # Open care requests that the scheduler cannot fully meet (GFR-007 ... GFR-010, SD-006).
         minor = next(p for p in self.patients[:-1] if p.guardian)
         open_requests = [
-            (by_area["east"][-1], "Remote", "09:00", "10:00", "FM", east_fm["doctor_id"], "Wants the same family doctor as last time."),
+            (by_area["east"][-1], "Remote", "09:00", "10:00", "GEN", east_fm["doctor_id"], "Wants the same family doctor as last time."),
             (by_area["north"][-1], "Offline", "15:00", "17:00", "GER", None, "Afternoon home visit; North has no car then on Mon/Wed/Fri."),
             (by_area["east"][-2], "Offline", "12:00", "14:00", "CARD", None, "Needs an ECG: one East car's ECG is broken."),
             (by_area["xiangshan"][-2], "Offline", "16:00", "18:00", "PED", None, "Xiangshan's car is in maintenance from 16:00."),
-            (by_area["science_park"][-1], "Offline", "13:00", "15:00", "FM", None, "Science Park has no car in the afternoon."),
+            (by_area["science_park"][-1], "Offline", "13:00", "15:00", "GEN", None, "Science Park has no car in the afternoon."),
             (minor, "Remote", "10:00", "12:00", "PED", None, "Guardian requests a video consultation."),
             (by_area["north"][-2], "Hospital", "09:00", "10:00", "CARD", None, "Comes to the hospital for an ECG; cardiology is busy then."),
         ]
