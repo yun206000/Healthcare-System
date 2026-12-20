@@ -253,7 +253,7 @@ As FR v4 says:
   in booking order, home visits in route order once the route is planned (SD-003), and a signed diagnosis
   marks the appointment `done`, so the queue moves on. Home visits can be booked until their window starts
   (409 `window_started`), hospital and remote bookings until it ends. Older databases:
-  [`v2_time_windows.sql`](db/migrations/v2_time_windows.sql) once.
+  [`v2_time_windows.sql`](db/migrations/v2_time_windows.sql) once (applied to the shared Supabase on 2026-12-20).
 - **Doctor hours have a setting** (ADM-002). `POST /api/doctors/{id}/availabilities` takes
   `setting: hospital` (default; hospital appointments and remote diagnosis) or `setting: home_visit`
   with the `patrol_car_id` the doctor rides in. A car carries one doctor at a time (409 `car_has_doctor`).
