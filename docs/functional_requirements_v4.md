@@ -262,7 +262,8 @@ The diagnosis records (RD) and system (SY) work is merged onto this version. It 
 - The doctor and car `EXCLUDE` constraints on `appointment` are dropped; the `check_window_capacity` trigger limits each window (10 hospital + remote, 5 home visits) and `renumber_window_queue` keeps the queue numbers (functions `time_window_of`, `window_capacity`, `renumber_queue`).
 - `doctor_availability_window_check`: regular weekly hours are exactly 08:30–12:00 or 13:30–17:00.
 - `resource_unavailability_doctor_window_check`: a doctor is unavailable for whole windows or whole days (the migration widens existing rows to the windows they touch).
-- For an existing database: `db/migrations/v2_time_windows.sql`. **Not yet applied to the shared Supabase database.**
+- For an existing database: `db/migrations/v2_time_windows.sql`. Applied to the shared Supabase database on 2026-12-20: it already had the windows,
+  so the migration only added `resource_unavailability_doctor_window_check` and widened one doctor's sick leave (08:00–20:00) to 08:30–17:00.
 
 ## v4 schema changes (new)
 
