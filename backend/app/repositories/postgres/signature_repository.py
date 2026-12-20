@@ -14,7 +14,7 @@ class SignatureRepository(PostgresRepository):
 
     def get_signature_state(self, diagnosis_id: int) -> Row | None:
         sql = text(
-            "SELECT diagnosis_id, doctor_id, signature_type "
+            "SELECT diagnosis_id, doctor_id, appointment_id, signature_type "
             "FROM diagnosis "
             "WHERE diagnosis_id = :diagnosis_id "
             "FOR UPDATE"

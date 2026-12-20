@@ -3866,6 +3866,18 @@
               ],
               "title": "Status"
             }
+          },
+          {
+            "name": "hide_cancelled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Leave out cancelled and rescheduled bookings (New diagnosis tab).",
+              "default": false,
+              "title": "Hide Cancelled"
+            },
+            "description": "Leave out cancelled and rescheduled bookings (New diagnosis tab)."
           }
         ],
         "responses": {
@@ -16517,6 +16529,60 @@
             "type": "string",
             "format": "date-time",
             "title": "Updated At"
+          },
+          "time_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TimeWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The booked window (morning 08:30-12:00, afternoon 13:30-17:00); scheduled_start/end are its times."
+          },
+          "queue_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Number",
+            "description": "Place in the doctor's queue for this window. Hospital and remote: booking order. Home visits: route order, None until the route is planned (show only the window)."
+          },
+          "now_serving": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Now Serving",
+            "description": "The current number of the same doctor's window (lowest number still waiting)."
+          },
+          "eta": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eta",
+            "description": "Home visits: planned arrival on the car's active route (same as the live map)."
+          },
+          "has_diagnosis": {
+            "type": "boolean",
+            "title": "Has Diagnosis",
+            "description": "A diagnosis exists for this appointment (New diagnosis disabled).",
+            "default": false
           }
         },
         "type": "object",
@@ -19684,15 +19750,18 @@
           "start_time": {
             "type": "string",
             "format": "time",
-            "title": "Start Time"
+            "title": "Start Time",
+            "description": "Regular hours: 08:30 (morning window) or 13:30 (afternoon window)."
           },
           "end_time": {
             "type": "string",
             "format": "time",
-            "title": "End Time"
+            "title": "End Time",
+            "description": "Regular hours: 12:00 (morning window) or 17:00 (afternoon window)."
           },
           "slot_type": {
             "$ref": "#/components/schemas/SlotType",
+            "description": "regular: one whole time window. emergency: on-call hours, any times.",
             "default": "regular"
           },
           "setting": {
@@ -19803,6 +19872,18 @@
           "specialty_code": {
             "type": "string",
             "title": "Specialty Code"
+          },
+          "specialty_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Name",
+            "description": "The department's name, e.g. General (patient pages)."
           }
         },
         "type": "object",
@@ -24921,7 +25002,8 @@
           "resource_id",
           "reason"
         ],
-        "title": "ResourceUnavailabilityCreate"
+        "title": "ResourceUnavailabilityCreate",
+        "description": "A doctor is unavailable for whole time windows (from 08:30 or 13:30 to 12:00 or 17:00, Asia/Taipei) or whole\ndays (00:00 to 00:00); otherwise 422 `not_a_time_window`. Patrol cars and crew members: any times."
       },
       "ResourceUnavailabilityCreated": {
         "properties": {
@@ -25604,7 +25686,43 @@
           },
           "is_free": {
             "type": "boolean",
-            "title": "Is Free"
+            "title": "Is Free",
+            "description": "A place is left in the window and the doctor is not unavailable."
+          },
+          "time_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TimeWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Regular slots: the window the slot is."
+          },
+          "capacity": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capacity",
+            "description": "Places in the window: 10 hospital + remote, 5 home visits."
+          },
+          "booked": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Booked",
+            "description": "Places taken (booked, confirmed or done)."
           }
         },
         "type": "object",
@@ -25952,6 +26070,15 @@
           "ends_at"
         ],
         "title": "TimePeriod"
+      },
+      "TimeWindow": {
+        "type": "string",
+        "enum": [
+          "morning",
+          "afternoon"
+        ],
+        "title": "TimeWindow",
+        "description": "Patients book a window, the same for every doctor: morning 08:30-12:00, afternoon 13:30-17:00."
       },
       "TokenResponse": {
         "properties": {

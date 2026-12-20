@@ -12,6 +12,12 @@ FR v4 rules (agreed 2026-12-08): patients may request and book home visits, but 
 car. The car of a home visit is the one the doctor rides in during the slot (ADM-002), or, for a
 slot without a car (v2 data), the nearest eligible car. Only the administrator may name a car.
 A care request's time window must lie within the 14-day booking horizon (PAT-002).
+
+Team update 2026-12-20: a slot is a whole time window (morning 08:30-12:00, afternoon 13:30-17:00)
+shared by up to 10 hospital + remote appointments or 5 home visits of the doctor. The booking takes
+the window's times; the database gives hospital and remote bookings their queue number (booking
+order), route planning gives home visits theirs. Home visits cannot be booked once their window has
+started (the route is running); hospital and remote bookings can, until the window ends.
 """
 
 import secrets
@@ -25,6 +31,7 @@ from app.core.db_errors import database_errors
 from app.core.errors import ApiError, Conflict, NotFound
 from app.core.security import Principal
 from app.core.timeutils import local_day_bounds
+from app.core.timewindows import capacity
 from app.repositories.postgres.appointment_repository import AppointmentRepository
 from app.repositories.postgres.care_request_repository import CareRequestRepository
 from app.repositories.postgres.crew_repository import CrewRepository
@@ -102,7 +109,8 @@ class BookingService:
         return AppointmentRead(
             appointment_id=row.appointment_id,
             patient_id=row.patient_id,
-            doctor=DoctorBrief(doctor_id=row.doctor_id, full_name=row.doctor_name, specialty_code=row.specialty_code),
+            doctor=DoctorBrief(doctor_id=row.doctor_id, full_name=row.doctor_name, specialty_code=row.specialty_code,
+                               specialty_name=row.specialty_name),
             patrol_car=PatrolCarBrief(patrol_car_id=row.patrol_car_id, plate_number=row.plate_number, status=row.car_status)
             if row.patrol_car_id else None,
             crew=[CrewBrief.model_validate(c) for c in crew],
@@ -117,6 +125,11 @@ class BookingService:
             triage_level=row.triage_level,
             status=row.status,
             updated_at=row.updated_at,
+            time_window=row.time_window,
+            queue_number=row.queue_number,
+            now_serving=row.now_serving if row.time_window else None,
+            eta=row.eta if is_home_visit(row.modality) and row.status in ("requested", "confirmed") else None,
+            has_diagnosis=row.has_diagnosis,
         )
 
     # ------------------------------------------------------------ care requests (PAT-002)
@@ -184,13 +197,12 @@ class BookingService:
         slot = self._doctors.get_slot(body.slot_id)
         if slot is None:
             raise NotFound("Slot", body.slot_id)
-        if slot.starts_at <= datetime.now(UTC):
-            raise Conflict("slot_in_past", f"Slot {body.slot_id} has already started; choose a later slot.")
+        home_visit = is_home_visit(request.modality)
+        self._check_window_open(slot, home_visit)
         if slot.doctor_id != body.doctor_id:
             raise ApiError(422, "slot_not_of_doctor", f"Slot {body.slot_id} belongs to doctor {slot.doctor_id}.")
         if request.specialty_code and doctor.specialty_code != request.specialty_code:
             raise ApiError(422, "wrong_specialty", f"Doctor {body.doctor_id} is not a {request.specialty_code} doctor.")
-        home_visit = is_home_visit(request.modality)
         if not home_visit and body.patrol_car_id is not None:
             raise ApiError(422, "car_not_allowed", "Only home visits use a patrol car.")
         self._check_car_choice(principal, body.patrol_car_id)
@@ -246,9 +258,13 @@ class BookingService:
         doctor = self._doctors.get(doctor_id) if specialty_code is not None else None
         if slot is None or (specialty_code is not None and (doctor is None or doctor.specialty_code != specialty_code)):
             raise Conflict("booking_conflict", "The doctor or slot no longer fits the request's area, specialty or time window.")
+        taken = self._doctors.window_bookings(slot_id, excluded_appointment_id=except_id)
+        if taken >= capacity(slot.setting):
+            raise Conflict("window_full", f"This time window is full ({taken} of {capacity(slot.setting)} places taken); "
+                                          "choose another window.")
         free = self._doctors.free_regular_slots_for_request([slot_id], patient_id, excluded_appointment_id=except_id)
         if slot_id not in free:
-            raise Conflict("booking_conflict", "The doctor, patient or selected time slot is no longer available.")
+            raise Conflict("booking_conflict", "The doctor or the patient is no longer available in this time window.")
         if not home_visit:
             return slot.starts_at, slot.ends_at, None
         if slot.patrol_car_id is not None:
@@ -269,6 +285,17 @@ class BookingService:
             raise Conflict("no_patrol_car", "No patrol car can take this home visit at that time.")
         chosen = preferred_car_id if preferred_car_id in eligible else eligible[0]
         return slot.starts_at, slot.ends_at, chosen
+
+    @staticmethod
+    def _check_window_open(slot, home_visit: bool) -> None:
+        """Home visits: not once the window has started (the car's route is running; only emergencies change
+        it). Hospital and remote: until the window ends (they join the end of the queue)."""
+        now = datetime.now(UTC)
+        if home_visit and slot.starts_at <= now:
+            raise Conflict("window_started", f"Slot {slot.slot_id}: home visits for this time window can no longer be "
+                                             "booked because the window has started; choose a later window.")
+        if slot.ends_at <= now:
+            raise Conflict("slot_in_past", f"Slot {slot.slot_id} has already ended; choose a later window.")
 
     @staticmethod
     def _check_car_choice(principal: Principal, car_id: int | None) -> None:
@@ -309,7 +336,7 @@ class BookingService:
         rows, total = self._appointments.search(
             day_start, day_end, filters.area_id, patient_id, doctor_id, filters.patrol_car_id,
             filters.modality.value if filters.modality else None, filters.status.value if filters.status else None,
-            filters.limit, filters.offset, crew_member_id=crew_member_id,
+            filters.limit, filters.offset, crew_member_id=crew_member_id, hide_cancelled=filters.hide_cancelled,
         )
         return to_page(rows, total, filters, AppointmentRead, self._to_read)
 
@@ -373,8 +400,7 @@ class BookingService:
         new_slot = self._doctors.get_slot(body.slot_id)
         if new_slot is None:
             raise NotFound("Slot", body.slot_id)
-        if new_slot.starts_at <= datetime.now(UTC):
-            raise Conflict("slot_in_past", f"Slot {body.slot_id} has already started; choose a later slot.")
+        self._check_window_open(new_slot, home_visit)
         self._check_setting(new_slot, home_visit)
         request = self._requests.get(row.care_request_id) if row.care_request_id is not None else None
         specialty = request.specialty_code if request is not None else row.specialty_code
@@ -396,7 +422,8 @@ class BookingService:
         return replacement_id
 
     def _log_plan_change(self, old, new, principal: Principal) -> None:
-        fields = {"appointment_id", "slot_id", "scheduled_start", "scheduled_end", "status", "triage_level"}
+        fields = {"appointment_id", "slot_id", "scheduled_start", "scheduled_end", "status", "triage_level",
+                  "time_window", "queue_number"}
         old_plan = self._to_read(old).model_dump(mode="json", include=fields)
         new_plan = self._to_read(new).model_dump(mode="json", include=fields)
         old_plan.update(doctor_id=old.doctor_id, patrol_car_id=old.patrol_car_id)

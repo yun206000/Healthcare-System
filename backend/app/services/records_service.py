@@ -14,6 +14,7 @@ from app.core.database import set_audit_context
 from app.core.errors import ApiError, Conflict, NotFound
 from app.core.security import Principal
 from app.core.storage import EvidenceStore, FileMissing, IntegrityMismatch, StoreNotConfigured
+from app.repositories.postgres.appointment_repository import AppointmentRepository
 from app.repositories.postgres.consent_repository import ConsentRepository
 from app.repositories.postgres.evidence_repository import EvidenceRepository
 from app.repositories.postgres.evidence_storage_repository import EvidenceStorageRepository
@@ -306,6 +307,10 @@ class RecordsService:
             raise Conflict("already_signed", f"Diagnosis {diagnosis_id} already has an institutional signature.")
 
         signed = repo.sign(diagnosis_id, body.signature_type, body.signature)
+        if row.appointment_id is not None:
+            # team update 2026-12-20: a signed diagnosis closes its appointment (status done), so the
+            # doctor's and the patient's "Now serving" number moves on to the next appointment
+            AppointmentRepository(self._session).mark_done(row.appointment_id)
         self._session.commit()
         return SignatureRead.model_validate(signed._mapping)
 

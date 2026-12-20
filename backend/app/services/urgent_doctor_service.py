@@ -7,10 +7,12 @@ FR v4: an emergency (RT-005) brings a patrol car and a doctor to the patient.
   that doctor attends and is proposed first. Otherwise the system proposes doctors on duty now:
   weekly hours cover the present, not unavailable, the right specialty when one is given. Free
   doctors come first. The administrator assigns one, who joins the car.
-* Bookings of the attending doctor or of the car during the urgent visit are moved out of the way:
-  each gets a replacement at its best alternative time (GFR-010, GFR-011). If there is none, it is
-  cancelled. Either way the patient is notified and can accept, choose another option or cancel
-  (RT-012).
+* Bookings of the attending doctor during the urgent visit are moved out of the way: each gets a
+  replacement at its best alternative time (GFR-010, GFR-011). If there is none, it is cancelled.
+  Either way the patient is notified and can accept, choose another option or cancel (RT-012).
+  Team update 2026-12-20: the home visits of the dispatched car itself are NOT moved. They stay on the
+  car's route after the emergency stop (RT-007): the emergency takes a queue number, everyone after it
+  moves down one, and patients whose arrival moves by more than the threshold are notified (RT-011).
 * The emergency becomes an urgent home-visit appointment: the alert's patient and location, the
   doctor and the car, triage level = the alert's urgency level, starting now.
 * The alert records the attending doctor (`assigned_doctor_id`, which Neo4j shows as
@@ -31,6 +33,7 @@ from app.core.db_errors import database_errors
 from app.core.errors import ApiError, Conflict, NotFound
 from app.core.security import Principal
 from app.core.timeutils import postgres_day_of_week
+from app.core.timewindows import window_at
 from app.repositories.postgres.alert_repository import AlertRepository
 from app.repositories.postgres.appointment_repository import AppointmentRepository
 from app.repositories.postgres.doctor_repository import DoctorRepository
@@ -80,7 +83,7 @@ class UrgentDoctorService:
         car_doctor = self._doctors.doctor_in_car(patrol_car_id, start, end) if patrol_car_id else None
         local = start.astimezone(self._settings.tz)
         rows = self._doctors.on_duty(postgres_day_of_week(local), local.time(), start, end, specialty_code,
-                                     include_doctor_id=car_doctor)
+                                     include_doctor_id=car_doctor, patrol_car_id=patrol_car_id)
         return car_doctor, sorted(rows, key=lambda r: (r.doctor_id != car_doctor, len(r.bookings), r.doctor_id))
 
     # ------------------------------------------------------------ proposals
@@ -171,9 +174,9 @@ class UrgentDoctorService:
             if match is None:
                 raise Conflict("doctor_not_available", f"Doctor {body.doctor_id} is not on duty or is unavailable now.")
 
-            # bookings of the doctor or of the car during the urgent visit
-            car_bookings = {a.appointment_id for a in self._appointments.overlapping("patrol_car_id", body.patrol_car_id, start, end)}
-            in_the_way = sorted(set(match.bookings) | car_bookings)
+            # bookings of the doctor elsewhere during the urgent visit (the car's own home visits stay on its
+            # route after the emergency stop and are renumbered, RT-007)
+            in_the_way = sorted(set(match.bookings))
             moved, sent = [], 0
             for appointment_id in in_the_way:
                 original = self._appointments.get(appointment_id)
@@ -196,6 +199,7 @@ class UrgentDoctorService:
                 patient_id=alert.patient_id, doctor_id=body.doctor_id, patrol_car_id=body.patrol_car_id,
                 location_id=alert.location_id, modality=Modality.offline.value,
                 scheduled_start=start, scheduled_end=end, triage_level=alert.urgency_level, status="confirmed",
+                time_window=window_at(start, self._settings.tz),   # its queue number comes with the route (RT-007)
             ))
             self._alerts.assign_doctor(alert_id, body.doctor_id, urgent_id)
             dispatch = {"alert_id": alert_id, "appointment_id": urgent_id, "patrol_car_id": body.patrol_car_id,

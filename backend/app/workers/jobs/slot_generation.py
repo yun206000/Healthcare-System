@@ -3,6 +3,10 @@
 Each slot copies the setting of its weekly hours (hospital or home_visit) and, for home visits,
 the patrol car the doctor rides in (ADM-002). A car carries one doctor at a time: a slot that
 would put a second doctor in the same car is skipped (the admin API rejects such hours).
+
+Team update 2026-12-20: regular hours are whole time windows (morning 08:30-12:00, afternoon
+13:30-17:00) and each becomes ONE slot that several patients share (10 hospital + remote, 5 home
+visits). Emergency (on-call) hours are still cut into 30-minute slots.
 """
 
 import logging
@@ -25,23 +29,30 @@ def generate_slots(connection: Connection, timezone: str) -> int:
         ),
         candidates AS (
             SELECT DISTINCT ON (availability.doctor_id, local_start)
-                   availability.doctor_id, local_start, availability.slot_type,
+                   availability.doctor_id, local_start, local_end, availability.slot_type,
                    availability.setting, availability.patrol_car_id
             FROM local_days
             JOIN doctor_availability AS availability
               ON availability.day_of_week = EXTRACT(DOW FROM local_days.day)
-            CROSS JOIN LATERAL generate_series(
-                local_days.day + availability.start_time,
-                local_days.day + availability.end_time - make_interval(mins => :minutes),
-                make_interval(mins => :minutes)
-            ) AS slots(local_start)
+            CROSS JOIN LATERAL (
+                SELECT local_start, CASE WHEN availability.slot_type = 'regular'
+                                         THEN local_days.day + availability.end_time   -- one slot per window
+                                         ELSE local_start + make_interval(mins => :minutes) END AS local_end
+                  FROM generate_series(
+                      local_days.day + availability.start_time,
+                      local_days.day + availability.end_time - make_interval(mins => :minutes),
+                      CASE WHEN availability.slot_type = 'regular'
+                           THEN availability.end_time - availability.start_time   -- a single step
+                           ELSE make_interval(mins => :minutes) END
+                  ) AS steps(local_start)
+            ) AS slots
             ORDER BY availability.doctor_id, local_start,
                      (availability.slot_type = 'emergency') DESC, availability.availability_id
         ),
         timed AS (
             SELECT doctor_id, slot_type, setting, patrol_car_id,
                    local_start AT TIME ZONE :timezone AS starts_at,
-                   (local_start + make_interval(mins => :minutes)) AT TIME ZONE :timezone AS ends_at,
+                   local_end AT TIME ZONE :timezone AS ends_at,
                    row_number() OVER (PARTITION BY patrol_car_id, local_start ORDER BY doctor_id) AS car_rank
             FROM candidates
         ),

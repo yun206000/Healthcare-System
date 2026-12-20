@@ -20,6 +20,7 @@ from app.core.errors import ApiError, NotFound
 from app.core.region import check_in_region, geocode
 from app.core.security import Principal
 from app.core.timeutils import local_day_bounds, now_in, postgres_day_of_week
+from app.core.timewindows import WINDOW_ORDER, visit_duration, window_at, window_bounds, window_of_start
 from app.repositories.postgres.appointment_repository import AppointmentRepository
 from app.repositories.postgres.area_repository import AreaRepository
 from app.repositories.postgres.location_repository import LocationRepository
@@ -333,12 +334,14 @@ class SpatialService:
     def plan_route(self, body: RoutePlanCreate) -> RouteRead:
         """SD-003: the car's day, saved as a new route version.
 
-        * Home visits are split into a morning block (booked before 12:00) and an afternoon block.
-          Inside each block the visit order is the shortest total road distance: stops snapped to
-          junctions, distance matrix (pgr_dijkstraCostMatrix), order (pgr_TSP). The car reaches the
-          first visit of a block no earlier than that block's first booked time, then drives on
-          without waiting (patients are told "morning" or "afternoon").
-        * The road path between consecutive stops comes from pgr_dijkstra.
+        * Home visits are planned per booked time window (morning 08:30-12:00, afternoon 13:30-17:00).
+          Each window is a round trip: the car leaves the depot when the window starts, visits the
+          window's patients in the order with the shortest total road distance (stops snapped to
+          junctions, distance matrix pgr_dijkstraCostMatrix, order pgr_TSP) and drives back to the
+          depot. Between the windows there is a lunch break and the doctor in the car can change, so
+          the afternoon starts from the depot again (team update 2026-12-20).
+        * Each visit takes HOME_VISIT_MINUTES; the road path between stops comes from pgr_dijkstra.
+        * The route order gives the home visits their queue numbers (per doctor and window).
         * RT-011: patients whose arrival moved by >= ETA_CHANGE_NOTIFY_MINUTES against the previous
           version are notified (`eta_change`).
         """
@@ -380,22 +383,17 @@ class SpatialService:
         reachable = [v for v in visits if visit_vid[v.appointment_id] in connected]
         unreachable = [v for v in visits if visit_vid[v.appointment_id] not in connected]
 
-        # morning and afternoon blocks, each in pgr_TSP order (the afternoon starts where the morning ended)
+        # one round trip per time window: depot -> visits in pgr_TSP order -> depot
         items: list[dict] = []
-        here = start_vid
-        for block in (
-            [v for v in reachable if v.scheduled_start.astimezone(tz).time() < NOON],
-            [v for v in reachable if v.scheduled_start.astimezone(tz).time() >= NOON],
-        ):
-            order = self._tsp_block(here, block, visit_vid)
-            first_booked = min((v.scheduled_start for v in block), default=None)
-            for i, v in enumerate(order):
-                items.append(dict(kind="home_visit", vid=visit_vid[v.appointment_id], location_id=v.location_id,
-                                  appointment_id=v.appointment_id, alert_id=None,
-                                  not_before=first_booked if i == 0 else None,
-                                  duration=v.scheduled_end - v.scheduled_start))
-            if order:
-                here = visit_vid[order[-1].appointment_id]
+        for name in WINDOW_ORDER:
+            block = [v for v in reachable if self._window(v) == name]
+            if not block:
+                continue
+            leave = window_bounds(body.route_date, name, tz)[0]
+            order = self._tsp_block(start_vid, block, visit_vid)
+            items += [self._visit_item(v, visit_vid, leave if i == 0 else None) for i, v in enumerate(order)]
+            if start_location_id is not None:
+                items.append(self._depot_item(start_vid, start_location_id))
 
         # the day starts at the car's first shift (08:00 without one)
         clock0 = datetime.combine(
@@ -405,17 +403,76 @@ class SpatialService:
         stops, coordinates, meters, seconds = self._timeline(items, start_vid, start_location_id, clock0, unreachable)
         with database_errors(self._session):
             route_id = self._store(body.patrol_car_id, body.route_date, "planned", stops, coordinates, meters, seconds)
+            self._number_queue(body.route_date, stops)
             self._session.commit()
         return self.get_route(route_id, None)
+
+    # ------------------------------------------------------------ time windows and queue numbers
+    def _window(self, visit) -> str:
+        """The booked window of a visit (an urgent visit without one: by its start time)."""
+        return visit.time_window or window_of_start(visit.scheduled_start, self._settings.tz)
+
+    @staticmethod
+    def _visit_item(visit, visit_vid: dict, leave_at) -> dict:
+        """A home visit stop. `leave_at`: the first visit of a window; the car leaves for it no earlier
+        than the window's start. A booked visit takes HOME_VISIT_MINUTES; an urgent one (no slot) its own time."""
+        duration = visit.scheduled_end - visit.scheduled_start if visit.slot_id is None else visit_duration()
+        return dict(kind="home_visit", vid=visit_vid[visit.appointment_id], location_id=visit.location_id,
+                    appointment_id=visit.appointment_id, alert_id=None, not_before=None, leave_at=leave_at,
+                    duration=duration)
+
+    @staticmethod
+    def _depot_item(depot_vid: int, depot_location_id: int) -> dict:
+        """Back to the depot at the end of a window (team update 2026-12-20)."""
+        return dict(kind="depot", vid=depot_vid, location_id=depot_location_id, appointment_id=None, alert_id=None,
+                    not_before=None, duration=timedelta(0))
+
+    def _number_queue(self, route_date, stops: list[dict]) -> None:
+        """Queue numbers of the home visits on the route, per doctor and window, in route order. Visits of the
+        window that are no longer on the route (already visited) keep their place before the rest; an
+        emergency stop counts as its urgent visit, so everyone after it moves down one number. Visits that
+        no route plans yet keep no number. Does not commit."""
+        tz = self._settings.tz
+        day_start, day_end = local_day_bounds(route_date, tz)
+        position: dict[int, int] = {}
+        for stop in stops:
+            appointment_id = stop["appointment_id"]
+            if appointment_id is None and stop["alert_id"] is not None:
+                appointment_id = self._session.execute(
+                    text("SELECT appointment_id FROM emergency_alert WHERE alert_id = :a"), {"a": stop["alert_id"]}
+                ).scalar_one_or_none()
+            if appointment_id is not None and appointment_id not in position:
+                position[appointment_id] = len(position)
+        groups: set[tuple[int, str]] = set()
+        for appointment_id in position:
+            row = self._appointments.get(appointment_id)
+            if row is None or row.status not in ("requested", "confirmed", "done"):
+                continue
+            window = row.time_window
+            if window is None:   # an urgent visit: the window it happens in
+                window = window_at(row.scheduled_start, tz)
+                if window is None:
+                    continue
+                self._appointments.update(appointment_id, {"time_window": window})
+            groups.add((row.doctor_id, window))
+        numbers: dict[int, int | None] = {}
+        for doctor_id, window in groups:
+            members = self._appointments.window_group(doctor_id, day_start, day_end, window)
+            earlier = [m for m in members if m.appointment_id not in position and m.queue_number is not None]
+            planned = sorted((m for m in members if m.appointment_id in position), key=lambda m: position[m.appointment_id])
+            for number, member in enumerate(earlier + planned, 1):
+                numbers[member.appointment_id] = number
+        self._appointments.set_queue_numbers(numbers)
 
     # ------------------------------------------------------------ shared by SD-003, RT-003, RT-007
     def _timeline(self, items: list[dict], start_vid: int, start_location_id: int | None, clock, unreachable: list):
         """Drive the items in order and build the route_stop rows (depot first, unreachable visits last)."""
         etas, coordinates, meters, seconds = self._drive(items, start_vid, clock)
         stops: list[dict] = []
-        if start_location_id is not None:
+        if start_location_id is not None:   # leaves the depot when the first window opens (not before)
+            leave = items[0].get("leave_at") if items else None
             stops.append(dict(stop_seq=0, location_id=start_location_id, appointment_id=None, alert_id=None,
-                              eta=clock, delay_minutes=None, reachable=True))
+                              eta=max(clock, leave) if leave else clock, delay_minutes=None, reachable=True))
         for item, eta in zip(items, etas):
             stops.append(dict(stop_seq=len(stops), location_id=item["location_id"], appointment_id=item["appointment_id"],
                               alert_id=item["alert_id"], eta=eta, delay_minutes=None, reachable=True))
@@ -459,13 +516,17 @@ class SpatialService:
         * Stops: the car's active home visits that day that it has not reached yet, plus open
           emergency stops of the previous version.
         * `alert` (RT-007): the alert's place comes first; the visits after it are re-ordered:
-          most urgent triage level first, then shortest road distance (pgr_TSP), per morning and
-          afternoon block. Without it (RT-003) the order is kept and only the roads and ETAs change.
+          most urgent triage level first, then shortest road distance (pgr_TSP), per time window.
+          Without it (RT-003) the order is kept and only the roads and ETAs change.
+        * Each window ends back at the depot; a later window starts from the depot when it opens.
+        * The new order gives new queue numbers (an emergency stop moves the visits after it down one),
+          and patients whose arrival moved by >= ETA_CHANGE_NOTIFY_MINUTES are notified (RT-011).
         * `min_slower_minutes` (RT-003): save only when the last remaining arrival is at least this many
           minutes (or 20 %) later than in the previous version, or when `force` (a blocked road on it).
 
         Returns None when nothing was saved, else {"route_id", "delays": [(appointment_id, previous eta,
-        new eta, minutes later)]}. The previous eta is the old route's, else the booked start.
+        new eta, minutes later)]}. The previous eta is the old route's (a visit without one has no delay:
+        its patient was told only the window).
         """
         self._need_roads()
         tz = self._settings.tz
@@ -481,10 +542,12 @@ class SpatialService:
 
         def done(v) -> bool:
             stop = old.get(v.appointment_id)
-            if stop is not None and stop.arrived_at is not None:
+            if v.status == "done" or (stop is not None and stop.arrived_at is not None):
                 return True
-            started = stop.eta if stop is not None and stop.eta else v.scheduled_start
-            return today and started + (v.scheduled_end - v.scheduled_start) <= now
+            if stop is None or stop.eta is None:   # not planned yet: still to visit
+                return False
+            stay = v.scheduled_end - v.scheduled_start if v.slot_id is None else visit_duration()
+            return today and stop.eta + stay <= now
 
         visits = [v for v in visits if not done(v)]
         alert_stops = [s for s in old_stops if s.alert_id and s.arrived_at is None and s.reachable
@@ -509,6 +572,8 @@ class SpatialService:
                 patrol_car_id, postgres_day_of_week(day_start)) or time(8, 0), tzinfo=tz)
 
         start_vid = self._snap(start_lon, start_lat)
+        depot = self._cars.depot(patrol_car_id)
+        depot_vid = self._snap(depot.lon, depot.lat) if depot is not None else None
         visit_vid = {v.appointment_id: self._snap(v.lon, v.lat) for v in visits}
         first: list[dict] = []
         if alert is not None:
@@ -524,22 +589,23 @@ class SpatialService:
                        location_id=s.location_id, appointment_id=None, alert_id=s.alert_id,
                        not_before=None, duration=timedelta(minutes=40), seq=s.stop_seq) for s in alert_stops]
 
-        connected = self._connected(start_vid, set(visit_vid.values()) | {i["vid"] for i in first + others})
+        connected = self._connected(start_vid, set(visit_vid.values()) | {i["vid"] for i in first + others}
+                                    | ({depot_vid} if depot_vid is not None else set()))
         reachable = [v for v in visits if visit_vid[v.appointment_id] in connected]
         unreachable = [v for v in visits if visit_vid[v.appointment_id] not in connected]
         first = [i for i in first if i["vid"] in connected]
         others = [i for i in others if i["vid"] in connected]
 
-        def item(v, not_before):
-            return dict(kind="home_visit", vid=visit_vid[v.appointment_id], location_id=v.location_id,
-                        appointment_id=v.appointment_id, alert_id=None,
-                        not_before=not_before, duration=v.scheduled_end - v.scheduled_start)
-
+        back = depot is not None and depot_vid in connected
         items = list(first)
-        here = first[-1]["vid"] if first else start_vid
-        for block in ([v for v in reachable if v.scheduled_start.astimezone(tz).time() < NOON],
-                      [v for v in reachable if v.scheduled_start.astimezone(tz).time() >= NOON]):
-            first_booked = min((v.scheduled_start for v in block), default=None)
+        if others:   # earlier emergencies still open keep their place before the visits
+            items += sorted(others, key=lambda i: i["seq"])
+        here = items[-1]["vid"] if items else start_vid
+        for name in WINDOW_ORDER:   # one trip per window, back to the depot at its end
+            block = [v for v in reachable if self._window(v) == name]
+            if not block:
+                continue
+            leave = window_bounds(route_date, name, tz)[0]
             if alert is not None:   # RT-007: urgency first, then road distance
                 order = []
                 for level in sorted({v.triage_level or 3 for v in block}):
@@ -549,10 +615,13 @@ class SpatialService:
                         here = visit_vid[group[-1].appointment_id]
             else:                   # RT-003: same order as before, new roads and times
                 seq = {a: s.stop_seq for a, s in old.items()}
-                order = sorted(block, key=lambda v: (seq.get(v.appointment_id, 10_000), v.scheduled_start))
-            items += [item(v, first_booked if i == 0 else None) for i, v in enumerate(order)]
-        if others:   # earlier emergencies still open keep their place before the visits
-            items = first + sorted(others, key=lambda i: i["seq"]) + items[len(first):]
+                order = sorted(block, key=lambda v: (seq.get(v.appointment_id, 10_000), v.appointment_id))
+            items += [self._visit_item(v, visit_vid, leave if i == 0 else None) for i, v in enumerate(order)]
+            if back:
+                items.append(self._depot_item(depot_vid, depot.location_id))
+                here = depot_vid
+        if back and items and items[-1]["kind"] != "depot":   # only emergency stops: back to the depot after them
+            items.append(self._depot_item(depot_vid, depot.location_id))
 
         stops, coordinates, meters, seconds = self._timeline(items, start_vid, start_location_id, clock0, unreachable)
         delays = []
@@ -560,10 +629,10 @@ class SpatialService:
             visit = next((v for v in visits if v.appointment_id == stop["appointment_id"]), None)
             if visit is None or stop["eta"] is None:
                 continue
-            # late against what the patient expects: the booked time, or the old ETA if that was later
-            before = visit.scheduled_start
-            if visit.appointment_id in old and old[visit.appointment_id].eta:
-                before = max(before, old[visit.appointment_id].eta)
+            # late against the arrival the old route planned (patients were told only the window before that)
+            if visit.appointment_id not in old or old[visit.appointment_id].eta is None:
+                continue
+            before = old[visit.appointment_id].eta
             late = (stop["eta"] - before).total_seconds() / 60
             if late >= 1:
                 stop["delay_minutes"] = round(late, 1)
@@ -571,13 +640,15 @@ class SpatialService:
 
         old_last = max((s.eta for s in old_stops if s.eta and s.arrived_at is None
                         and (s.appointment_id in visit_vid or s.alert_id)), default=None)
-        new_last = max((s["eta"] for s in stops if s["eta"]), default=None)
+        new_last = max((s["eta"] for s in stops if s["eta"] and (s["appointment_id"] or s["alert_id"])), default=None)
         slower = round((new_last - old_last).total_seconds() / 60, 1) if old_last and new_last else 0.0
         if min_slower_minutes is not None and not force:
             remaining = max((old_last - clock0).total_seconds() / 60, 1) if old_last else 1
             if old_last is None or (slower < min_slower_minutes and slower < 0.2 * remaining):
                 return None
         route_id = self._store(patrol_car_id, route_date, reason, stops, coordinates, meters, seconds)
+        if alert is not None or reason != "traffic":   # a new order: new queue numbers (traffic keeps the order)
+            self._number_queue(route_date, stops)
         return {"route_id": route_id, "delays": delays, "slower_minutes": slower}
 
     def _notify_eta_changes(self, old_etas: dict, stops: list[dict], route_id: int) -> int:
@@ -609,12 +680,14 @@ class SpatialService:
     def _drive(self, items: list[dict], start_vid: int, clock):
         """Drive the stops in order: road path per leg, ETA per stop.
 
-        A home visit that opens a block is not reached before the block's first booked time; other
-        visits and emergency stops follow without waiting. Returns (ETA per stop, line coordinates,
-        metres, seconds)."""
+        The first visit of a time window is left for no earlier than the window's start (`leave_at`);
+        other visits, emergency stops and the return to the depot follow without waiting. Returns (ETA
+        per stop, line coordinates, metres, seconds)."""
         here, coordinates, meters, seconds, out = start_vid, [], 0.0, 0.0, []
         for item in items:
-            leg = self._routing.shortest_path(here, item["vid"], "length")
+            if item.get("leave_at") is not None:
+                clock = max(clock, item["leave_at"])
+            leg = self._routing.shortest_path(here, item["vid"], "length") if here != item["vid"] else None
             if leg is not None and leg.geometry:
                 coordinates += leg.geometry["coordinates"][1 if coordinates else 0:]
             leg_s = float(leg.seconds) if leg else 0.0
@@ -708,7 +781,6 @@ class SpatialService:
         return CoverageGapReport(date=query.date, computed_at=now_in(tz), gaps=gaps, fully_covered_area_ids=fully_covered)
 
 
-NOON = time(12, 0)   # morning block: home visits booked before noon
 
 
 def _union(periods: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:

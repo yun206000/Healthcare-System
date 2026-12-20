@@ -103,14 +103,19 @@ ent('doctor_availability','sched',[('availability_id','SERIAL','PK'),('doctor_id
   ('patrol_car_id','INT REFERENCES patrol_car','FK')],
   # ADM-002: hospital hours (hospital appointments, remote diagnosis) or home-visit hours in a named
   # patrol car. NULL setting = v2 data that predates the rule: usable for either setting.
+  # Team update 2026-12-20: regular hours are whole time windows, the same for every doctor:
+  # morning 08:30-12:00 or afternoon 13:30-17:00. Emergency (on-call) hours keep their own times.
   extra=['CHECK (end_time > start_time)',
-         "CHECK (CASE setting WHEN 'home_visit' THEN patrol_car_id IS NOT NULL ELSE patrol_car_id IS NULL END)"])
+         "CHECK (CASE setting WHEN 'home_visit' THEN patrol_car_id IS NOT NULL ELSE patrol_car_id IS NULL END)",
+         "CONSTRAINT doctor_availability_window_check CHECK (slot_type <> 'regular' OR (start_time, end_time) IN "
+         "(('08:30'::time, '12:00'::time), ('13:30'::time, '17:00'::time)))"])
 ent('doctor_slot','sched',[('slot_id','BIGSERIAL','PK'),('doctor_id','INT NOT NULL REFERENCES doctor','FK'),
   ('starts_at','TIMESTAMPTZ NOT NULL',''),('ends_at','TIMESTAMPTZ NOT NULL',''),
   ('slot_type',"TEXT NOT NULL CHECK (slot_type IN ('regular','emergency'))",''),
   ('setting',"TEXT CHECK (setting IN ('hospital','home_visit'))",''),
   ('patrol_car_id','INT REFERENCES patrol_car','FK')],
   # setting and car are copied from doctor_availability. GFR-009: a car carries one doctor at a time.
+  # A regular slot is one whole time window (team update 2026-12-20); it holds several appointments.
   extra=['UNIQUE (doctor_id, starts_at)','CHECK (ends_at > starts_at)',
          "CHECK (CASE setting WHEN 'home_visit' THEN patrol_car_id IS NOT NULL ELSE patrol_car_id IS NULL END)",
          'EXCLUDE USING gist (patrol_car_id WITH =, tstzrange(starts_at, ends_at) WITH &&) WHERE (patrol_car_id IS NOT NULL)'],
@@ -120,7 +125,12 @@ ent('resource_unavailability','sched',[('unavailability_id','SERIAL','PK'),
   ('crew_member_id','INT REFERENCES crew_member','FK'),
   ('starts_at','TIMESTAMPTZ NOT NULL',''),('ends_at','TIMESTAMPTZ NOT NULL',''),('reason','TEXT NOT NULL',''),
   ('created_by','INT NOT NULL REFERENCES app_user','FK')],
-  extra=['CHECK (num_nonnulls(doctor_id, patrol_car_id, crew_member_id) = 1)','CHECK (ends_at > starts_at)'],
+  # Team update 2026-12-20: a doctor is unavailable for whole time windows (08:30-12:00, 13:30-17:00) or whole
+  # days, because patients book windows; patrol cars and crew members for any times.
+  extra=['CHECK (num_nonnulls(doctor_id, patrol_car_id, crew_member_id) = 1)','CHECK (ends_at > starts_at)',
+         "CONSTRAINT resource_unavailability_doctor_window_check CHECK (doctor_id IS NULL OR "
+         "((starts_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '08:30', '13:30') "
+         "AND (ends_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '12:00', '17:00')))"],
   graph=N('Unavailability'))
 ent('patrol_schedule','sched',[('patrol_schedule_id','SERIAL','PK'),('patrol_car_id','INT NOT NULL REFERENCES patrol_car','FK'),
   ('area_id','INT NOT NULL REFERENCES area','FK'),('day_of_week','SMALLINT NOT NULL CHECK (day_of_week BETWEEN 0 AND 6)',''),
@@ -151,12 +161,16 @@ ent('appointment','sched',[('appointment_id','SERIAL','PK'),('patient_id','INT N
   ('scheduled_start','TIMESTAMPTZ NOT NULL',''),('scheduled_end','TIMESTAMPTZ NOT NULL',''),
   ('triage_level','SMALLINT CHECK (triage_level BETWEEN 1 AND 3)',''),
   ('status',"TEXT NOT NULL DEFAULT 'requested' CHECK (status IN ('requested','confirmed','done','cancelled','rescheduled'))",''),
-  ('video_link','TEXT','')],  # PAT-002 / GFR-011 / RD-002: the hospital system's video-call link, Remote only
+  ('video_link','TEXT',''),  # PAT-002 / GFR-011 / RD-002: the hospital system's video-call link, Remote only
+  # Team update 2026-12-20: patients book a time window; the queue number orders the patients of one
+  # doctor's window (hospital + remote: booking order; home visits: route order, NULL until planned).
+  ('time_window',"TEXT CHECK (time_window IN ('morning','afternoon'))",''),
+  ('queue_number','SMALLINT CHECK (queue_number > 0)','')],
+  # A window holds several appointments, so the doctor and car time-range EXCLUDE constraints are gone:
+  # the check_window_capacity trigger limits each window instead (10 hospital + remote, 5 home visits).
   extra=['CHECK (scheduled_end > scheduled_start)',
          "CONSTRAINT appointment_video_link_remote_check CHECK (modality = 'Remote' OR video_link IS NULL)",
-         "CONSTRAINT appointment_video_link_https_check CHECK (video_link IS NULL OR video_link ~ '^https://')",
-         "EXCLUDE USING gist (doctor_id WITH =, tstzrange(scheduled_start, scheduled_end) WITH &&) WHERE (status IN ('requested','confirmed'))",
-         "EXCLUDE USING gist (patrol_car_id WITH =, tstzrange(scheduled_start, scheduled_end) WITH &&) WHERE (status IN ('requested','confirmed'))"],
+         "CONSTRAINT appointment_video_link_https_check CHECK (video_link IS NULL OR video_link ~ '^https://')"],
   graph=N('Appointment'))
 ent('emergency_alert','sched',[('alert_id','SERIAL','PK'),('patient_id','INT NOT NULL REFERENCES patient','FK'),
   ('location_id','INT NOT NULL REFERENCES location','FK'),
@@ -421,6 +435,8 @@ ddl += [
  'CREATE INDEX ON appointment (scheduled_start);',
  'CREATE INDEX ON email_outbox (status, email_id);',
  'CREATE INDEX ON appointment (patient_id);',
+ 'CREATE INDEX ON appointment (slot_id) WHERE slot_id IS NOT NULL;',
+ 'CREATE INDEX ON appointment (doctor_id, time_window, scheduled_start) WHERE time_window IS NOT NULL;',
  'CREATE INDEX ON doctor_slot (doctor_id, starts_at);',
  'CREATE INDEX ON diagnosis (patient_id, diagnosed_at);',
  'CREATE INDEX ON diagnosis (retention_until);',
@@ -436,6 +452,90 @@ ddl += [
  'CREATE INDEX ON auth_session (user_id) WHERE revoked_at IS NULL;',
  'CREATE UNIQUE INDEX one_active_route_per_car_day ON route (patrol_car_id, route_date) WHERE is_active;',
  '']
+
+# Team update 2026-12-20: time windows, window capacity and queue numbers (also in
+# db/migrations/v2_time_windows.sql for databases that already exist).
+TIME_WINDOW_SQL = '''
+-- ---------------------------------------------------------------- time windows and queue numbers (team update 2026-12-20)
+-- Patients book a time window: morning 08:30-12:00 or afternoon 13:30-17:00 (Asia/Taipei), the same
+-- for every doctor. A regular doctor_slot is one whole window. Per doctor and window at most 10
+-- hospital + remote appointments, or 5 home visits (the setting of the slot decides).
+CREATE OR REPLACE FUNCTION time_window_of(ts TIMESTAMPTZ) RETURNS TEXT LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN (ts AT TIME ZONE 'Asia/Taipei')::time < '13:30' THEN 'morning' ELSE 'afternoon' END
+$$;
+
+CREATE OR REPLACE FUNCTION window_capacity(p_setting TEXT) RETURNS INT LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN p_setting = 'home_visit' THEN 5 ELSE 10 END
+$$;
+
+-- Queue numbers of one doctor's window. Hospital and remote: first booked, first served (booking
+-- order = appointment_id). Home visits: the backend numbers them in route order after planning;
+-- here they only close the gap a cancelled or moved visit leaves. Cancelled, rescheduled: no number.
+CREATE OR REPLACE FUNCTION renumber_queue(p_doctor_id INT, p_day DATE, p_window TEXT, p_home BOOLEAN)
+RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_window IS NULL THEN RETURN; END IF;
+  UPDATE appointment a SET queue_number = NULL
+   WHERE a.doctor_id = p_doctor_id AND a.time_window = p_window
+     AND (a.scheduled_start AT TIME ZONE 'Asia/Taipei')::date = p_day
+     AND (a.modality = 'Offline') = p_home
+     AND a.status NOT IN ('requested','confirmed','done') AND a.queue_number IS NOT NULL;
+  UPDATE appointment a SET queue_number = r.q
+    FROM (SELECT b.appointment_id,
+                 row_number() OVER (ORDER BY CASE WHEN p_home THEN b.queue_number END, b.appointment_id) AS q
+            FROM appointment b
+           WHERE b.doctor_id = p_doctor_id AND b.time_window = p_window
+             AND (b.scheduled_start AT TIME ZONE 'Asia/Taipei')::date = p_day
+             AND (b.modality = 'Offline') = p_home
+             AND b.status IN ('requested','confirmed','done')
+             AND (NOT p_home OR b.queue_number IS NOT NULL)) r
+   WHERE a.appointment_id = r.appointment_id AND a.queue_number IS DISTINCT FROM r.q;
+END $$;
+
+-- Before a booking or a move: the window of the slot, and its capacity. The slot row is locked, so two
+-- bookings of the same window wait for each other.
+CREATE OR REPLACE FUNCTION check_window_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE s RECORD; taken INT;
+BEGIN
+  IF NEW.slot_id IS NULL THEN RETURN NEW; END IF;
+  SELECT slot_type, setting, starts_at INTO s FROM doctor_slot WHERE slot_id = NEW.slot_id FOR UPDATE;
+  IF s.slot_type = 'regular' THEN NEW.time_window := time_window_of(s.starts_at); END IF;
+  IF NEW.status NOT IN ('requested','confirmed')
+     OR (TG_OP = 'UPDATE' AND OLD.slot_id = NEW.slot_id AND OLD.status IN ('requested','confirmed','done')) THEN
+    RETURN NEW;
+  END IF;
+  SELECT count(*) INTO taken FROM appointment
+   WHERE slot_id = NEW.slot_id AND status IN ('requested','confirmed','done') AND appointment_id <> NEW.appointment_id;
+  IF taken >= window_capacity(s.setting) THEN
+    RAISE EXCEPTION 'This time window is full (% of % places taken).', taken, window_capacity(s.setting);
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER appointment_window_capacity BEFORE INSERT OR UPDATE OF slot_id, status ON appointment
+  FOR EACH ROW EXECUTE FUNCTION check_window_capacity();
+
+-- After a booking, a cancellation or a move: renumber the window(s) involved. A new home visit gets
+-- no number here (route planning gives it one).
+CREATE OR REPLACE FUNCTION renumber_window_queue() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.modality <> 'Offline' THEN
+      PERFORM renumber_queue(NEW.doctor_id, (NEW.scheduled_start AT TIME ZONE 'Asia/Taipei')::date, NEW.time_window, false);
+    END IF;
+    RETURN NULL;
+  END IF;
+  PERFORM renumber_queue(NEW.doctor_id, (NEW.scheduled_start AT TIME ZONE 'Asia/Taipei')::date, NEW.time_window,
+                         NEW.modality = 'Offline');
+  IF (OLD.doctor_id, OLD.time_window, (OLD.scheduled_start AT TIME ZONE 'Asia/Taipei')::date)
+     IS DISTINCT FROM (NEW.doctor_id, NEW.time_window, (NEW.scheduled_start AT TIME ZONE 'Asia/Taipei')::date) THEN
+    PERFORM renumber_queue(OLD.doctor_id, (OLD.scheduled_start AT TIME ZONE 'Asia/Taipei')::date, OLD.time_window,
+                           OLD.modality = 'Offline');
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER appointment_queue AFTER INSERT OR UPDATE OF slot_id, status ON appointment
+  FOR EACH ROW EXECUTE FUNCTION renumber_window_queue();
+'''
 
 ddl.append('''-- ---------------------------------------------------------------- graph sync outbox (GFR-004)
 -- One row per committed change to a projected table. The sync worker reads pending rows,
@@ -454,6 +554,7 @@ for n in order:
         pk = pk_cols(n)[0]
         ddl.append(f"CREATE TRIGGER {n}_graph_sync AFTER INSERT OR UPDATE OR DELETE ON {n} "
                    f"FOR EACH ROW EXECUTE FUNCTION enqueue_graph_sync('{pk}');")
+ddl.append(TIME_WINDOW_SQL)
 ddl.append('''
 -- ---------------------------------------------------------------- retention (DM-001, DM-012)
 CREATE OR REPLACE FUNCTION retention_date(kind TEXT, created DATE, birth DATE) RETURNS DATE LANGUAGE sql STABLE AS $$

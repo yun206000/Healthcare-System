@@ -1,7 +1,9 @@
 """Real-time changes to the schedule (RT-008 ... RT-012) and the plan change log (SY-001).
 
 * RT-008 / RT-009: a doctor (for themselves) or the administrator marks a doctor, patrol car or crew
-  member unavailable for a window. The window is saved in `resource_unavailability`, which every
+  member unavailable for a window. Team update 2026-12-20: patients book time windows, so a doctor is
+  unavailable for whole windows (08:30 or 13:30 to 12:00 or 17:00) or whole days; cars and crew for any
+  times. The window is saved in `resource_unavailability`, which every
   search and booking already treats as busy (GFR-009). The answer lists the active appointments
   that need the resource during the window.
   - Doctor: each affected patient gets a `doctor_unavailable` notification with the best
@@ -34,6 +36,7 @@ from app.core.config import Settings
 from app.core.db_errors import database_errors
 from app.core.errors import ApiError, Conflict, NotFound
 from app.core.security import Principal
+from app.core.timewindows import whole_windows
 from app.repositories.postgres.appointment_repository import AppointmentRepository
 from app.repositories.postgres.crew_repository import CrewRepository
 from app.repositories.postgres.doctor_repository import DoctorRepository
@@ -141,6 +144,10 @@ class RealtimeService:
     # ------------------------------------------------------------ RT-008 / RT-009 unavailability
     def mark_unavailable(self, body: ResourceUnavailabilityCreate, principal: Principal) -> ResourceUnavailabilityCreated:
         self._check_resource(body, principal)
+        if body.resource_type == ResourceType.doctor and not whole_windows(body.starts_at, body.ends_at, self._settings.tz):
+            raise ApiError(422, "not_a_time_window",
+                           "A doctor is unavailable for whole time windows: from 08:30 or 13:30 to 12:00 or 17:00 "
+                           "(or whole days, from 00:00 to 00:00).")
         now = self._db_now()
         if body.ends_at <= now:
             raise ApiError(422, "window_in_past", "The unavailability window has already ended.")
@@ -335,7 +342,13 @@ class RealtimeService:
             from_car = visit.patrol_car_id
             self._appointments.update(visit.appointment_id, {"patrol_car_id": body.to_patrol_car_id})
             if visit.slot_id is not None:
+                # the doctor moves to the receiving car for the whole time window, and so do the other home
+                # visits of that window (team update 2026-12-20: one slot = one window)
                 self._doctors.move_slot_to_car(visit.slot_id, body.to_patrol_car_id)
+                self._session.execute(text(
+                    "UPDATE appointment SET patrol_car_id = :car, updated_at = now() "
+                    "WHERE slot_id = :slot AND status IN ('requested', 'confirmed') AND patrol_car_id IS DISTINCT FROM :car"
+                ), {"slot": visit.slot_id, "car": body.to_patrol_car_id})
 
             message = {"appointment_id": visit.appointment_id, "from_patrol_car_id": from_car,
                        "to_patrol_car_id": body.to_patrol_car_id, "scheduled_start": visit.scheduled_start}

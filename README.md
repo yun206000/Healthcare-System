@@ -139,7 +139,8 @@ psql "$env:POSTGRES_URI" -v ON_ERROR_STOP=1 -f db/seed/seed_synthetic.sql
 * Besides their home, some patients have a work place, a day care centre or a relative's home
   (`patient_location`, not primary), and several alerts happen away from home (market, railway station, bike path).
 * Route planning demo (SD-003): patrol car 1 has four home visits in the North area 3 days after the load day
-  (09:00-10:30, doctor 1), booked in the order of the shortest road route. Plan them with `POST /api/routes` for that date, area 1, car 1.
+  (morning window, doctor 1), booked in the order of the shortest road route. Planning gives them their
+  queue numbers; each window is a round trip from the depot. Plan them with `POST /api/routes` for that date, area 1, car 1.
 * Emergencies: yesterday at 10:40 a phoned-in emergency took car 1 and doctor 1 off their round (stored example,
   alert 1). For a live demo, enter a new alert as the admin; today car 1 also has afternoon visits to re-plan.
 * Car breakdown: mark car 1 unavailable tomorrow afternoon and car 2 (standby, same area) can take its visits;
@@ -244,9 +245,20 @@ As FR v4 says:
   with no car, and book without `patrol_car_id` (sending one returns 403 `car_assigned_by_system`).
   The car is the one the doctor rides in during the slot, or, for a slot without a car, the nearest
   eligible car. The administrator still sees and may choose cars (`/patrol-car-candidates`).
+- **Patients book a time window** (team update 2026-12-20): morning 08:30-12:00 or afternoon 13:30-17:00,
+  the same for every doctor. A regular slot is one whole window, shared by up to 10 hospital + remote
+  bookings or 5 home visits of the doctor (`GET /api/doctors/{id}/slots` shows `capacity` and `booked`); a
+  full window answers 409 `window_full`, and the database refuses one too (`check_window_capacity`). An
+  appointment has `time_window`, `queue_number` and `now_serving`: hospital and remote bookings are numbered
+  in booking order, home visits in route order once the route is planned (SD-003), and a signed diagnosis
+  marks the appointment `done`, so the queue moves on. Home visits can be booked until their window starts
+  (409 `window_started`), hospital and remote bookings until it ends. Older databases:
+  [`v2_time_windows.sql`](db/migrations/v2_time_windows.sql) once.
 - **Doctor hours have a setting** (ADM-002). `POST /api/doctors/{id}/availabilities` takes
   `setting: hospital` (default; hospital appointments and remote diagnosis) or `setting: home_visit`
   with the `patrol_car_id` the doctor rides in. A car carries one doctor at a time (409 `car_has_doctor`).
+  Regular hours are exactly one window, 08:30-12:00 or 13:30-17:00 (422 otherwise); on-call
+  (`slot_type: emergency`) hours keep any times and become 30-minute slots.
   Generated slots copy both. Slots without a setting (v2 seed data) fit either kind of visit.
 - **Search** (GFR-007): a home visit needs a `home_visit` slot of a doctor practising in the patient's
   area; a remote diagnosis needs a `hospital` slot and no area check. Booking a slot of the wrong
@@ -260,9 +272,10 @@ As FR v4 says:
 - **Urgent doctor** (GFR-013). `GET /api/emergency-alerts/{id}/doctor-candidates?patrol_car_id=` proposes
   the doctor riding in that car first (`rides_in_car`), then doctors on duty now. `POST
   .../doctor-assignment` with `doctor_id` and `patrol_car_id` creates the urgent home-visit appointment
-  (triage = urgency), moves the doctor's and the car's bookings in the way to their best alternative
+  (triage = urgency), moves the attending doctor's other bookings in the way to their best alternative
   (or cancels them), notifies everyone, sets the alert `dispatched` with `assigned_doctor_id`
-  (Neo4j `ASSIGNED_TO`) and logs the change.
+  (Neo4j `ASSIGNED_TO`) and logs the change. The car's own home visits are not moved: they stay on its
+  route after the emergency stop, move down one queue number and get an arrival-time notice (RT-007).
 
 ### Login, unavailability and notifications (SY-001, SY-002, RT-008 ... RT-012)
 
@@ -275,7 +288,10 @@ As FR v4 says:
   the same as a login, so the patient is signed in. Only patient accounts can be made this way.
 - **Unavailable doctor** (RT-008): the doctor posts `{"resource_type":"doctor","resource_id":<own id>,
   "starts_at":...,"ends_at":...,"reason":...}` to `/api/resource-unavailabilities`. Each affected patient
-  gets a `doctor_unavailable` notification with the best alternative.
+  gets a `doctor_unavailable` notification with the best alternative. Patients book time windows, so a
+  doctor is unavailable for whole windows: from 08:30 or 13:30 to 12:00 or 17:00, or whole days (00:00 to
+  00:00); other times answer 422 `not_a_time_window`, and the database refuses them too. Cars and crew
+  members can be unavailable for any times.
 - **Email to the patient** (RT-008, team decision): the same notification also queues an email in
   `email_outbox` (same transaction) when the patient has an email address; so does an emergency that moves
   or cancels a visit (GFR-013). The email worker sends them by SMTP and retries failures (5 tries, 30 s
@@ -448,7 +464,8 @@ client ─HTTPS─▶ api (controllers) ──▶ services ──▶ repositorie
 * **Consistency (GFR-004/005).** A change and its outbox row commit together. The worker
   re-reads the current row and MERGEs it on the PostgreSQL id, so replays are idempotent.
   Failed rows are retried, and answers built from stale entities carry `graph_may_be_stale`.
-  Bookings always re-check conflicts in PostgreSQL (EXCLUDE constraints).
+  Bookings always re-check conflicts in PostgreSQL (the slot row is locked and the
+  `check_window_capacity` trigger limits each time window).
 
 ### Diagnosis records and the access log (RD-001 ... RD-009)
 
@@ -533,7 +550,7 @@ client ─HTTPS─▶ api (controllers) ──▶ services ──▶ repositorie
   reproducible demo dataset (`--seed`, default 42). It covers:
   * one hospital, where all 10 doctors work;
   * 40 patients in four patrol areas of Hsinchu, including minors and one who moved;
-  * 10 doctors with slots for 14 days;
+  * 10 doctors with one slot per time window for 14 days;
   * 5 cars with crew shifts and equipment, one item broken and one expired;
   * overlapping and uncovered patrol schedules;
   * unavailable doctor, car and nurse windows, and conflicting care requests;

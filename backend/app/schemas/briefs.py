@@ -1,6 +1,6 @@
 """Small summaries embedded in other responses, to avoid N+1 calls from the frontend."""
 
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, Field
 
 from app.schemas.common import ApiModel
 from app.schemas.enums import AppointmentStatus, AreaType, CrewRole, Modality, PatrolCarStatus, Role
@@ -10,6 +10,7 @@ class DoctorBrief(ApiModel):
     doctor_id: int
     full_name: str
     specialty_code: str
+    specialty_name: str | None = Field(default=None, description="The department's name, e.g. General (patient pages).")
 
 
 class PatrolCarBrief(ApiModel):

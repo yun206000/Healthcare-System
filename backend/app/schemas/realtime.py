@@ -231,6 +231,9 @@ class CrewDispatchRead(ApiModel):
 
 # ---------------------------------------------------------------- unavailability and reassignment (RT-007 ... RT-010)
 class ResourceUnavailabilityCreate(TimeWindowRequest):
+    """A doctor is unavailable for whole time windows (from 08:30 or 13:30 to 12:00 or 17:00, Asia/Taipei) or whole
+    days (00:00 to 00:00); otherwise 422 `not_a_time_window`. Patrol cars and crew members: any times."""
+
     resource_type: ResourceType
     resource_id: Id
     reason: str = Field(min_length=3, max_length=500, examples=["breakdown", "sick leave"])
