@@ -1055,6 +1055,87 @@ def test_rt_008_012_doctor_unavailable_patient_accepts_alternative(stack, home_r
         drain(worker)
 
 
+def test_rt_008_doctor_marks_time_windows_as_the_schedule_page_does(stack):
+    """Team update 2026-12-20: the doctor's schedule page marks whole time windows (or a whole day) unavailable,
+    sending Taipei times as `YYYY-MM-DDTHH:MM:00+08:00`. The window's slot is then not free and cannot be booked;
+    making it available again frees it; part of a window is refused."""
+    settings, engine, _, api, worker = stack
+    day = (datetime.now(settings.tz).date() + timedelta(days=6)).isoformat()
+    next_day = (datetime.now(settings.tz).date() + timedelta(days=7)).isoformat()
+
+    def tpe(on: str, hhmm: str) -> str:   # the frontend's tpeIso()
+        return f"{on}T{hhmm}:00+08:00"
+
+    with engine.begin() as conn:   # a doctor of their own with both windows at the hospital that day
+        specialty, clinic = conn.execute(text(
+            "SELECT specialty_code, clinic_id FROM doctor ORDER BY doctor_id LIMIT 1")).one()
+        doctor = conn.execute(text("""
+            INSERT INTO doctor (full_name, license_no, specialty_code, clinic_id, practice_area_id)
+            VALUES ('RT-008 window doctor', 'rt008-' || to_char(clock_timestamp(), 'HH24MISSUS'), :specialty, :clinic, NULL)
+            RETURNING doctor_id"""), {"specialty": specialty, "clinic": clinic}).scalar_one()
+        slots = {name: conn.execute(text("""
+            INSERT INTO doctor_slot (doctor_id, starts_at, ends_at, slot_type, setting)
+            VALUES (:d, :s, :e, 'regular', 'hospital') RETURNING slot_id"""),
+            {"d": doctor, "s": tpe(day, start), "e": tpe(day, end)}).scalar_one()
+            for name, (start, end) in {"morning": ("08:30", "12:00"), "afternoon": ("13:30", "17:00")}.items()}
+        patient = conn.execute(text("""
+            SELECT p.patient_id FROM patient p WHERE NOT EXISTS (
+                SELECT 1 FROM appointment a WHERE a.patient_id = p.patient_id AND a.status IN ('requested', 'confirmed')
+                   AND a.scheduled_start < CAST(:e AS timestamptz) AND a.scheduled_end > CAST(:s AS timestamptz))
+             ORDER BY p.patient_id LIMIT 1"""), {"s": tpe(day, "08:30"), "e": tpe(day, "12:00")}).scalar_one()
+    drain(worker)
+
+    def free() -> dict[str, bool]:
+        response = api.get(f"/api/doctors/{doctor}/slots", params={
+            "starts_from": tpe(day, "00:00"), "starts_before": tpe(next_day, "00:00"), "free_only": "false"})
+        assert response.status_code == 200, response.text
+        by_id = {s["slot_id"]: s["is_free"] for s in response.json()}
+        return {name: by_id[slot_id] for name, slot_id in slots.items()}
+
+    def mark(start: str, end: str):
+        return api.post("/api/resource-unavailabilities", json={
+            "resource_type": "doctor", "resource_id": doctor, "reason": "conference", "starts_at": start, "ends_at": end})
+
+    windows = []
+    try:
+        assert free() == {"morning": True, "afternoon": True}
+        for start, end in (("09:00", "12:00"), ("08:30", "11:00"), ("12:00", "13:30")):   # not whole windows
+            response = mark(tpe(day, start), tpe(day, end))
+            assert response.status_code == 422 and response.json()["code"] == "not_a_time_window", response.text
+
+        response = mark(tpe(day, "08:30"), tpe(day, "12:00"))   # the morning window
+        assert response.status_code == 201, response.text
+        windows.append(response.json()["unavailability"]["unavailability_id"])
+        assert response.json()["affected_appointments"] == []
+        assert free() == {"morning": False, "afternoon": True}
+
+        body = {"patient_id": patient, "modality": "Hospital", "specialty_code": specialty, "preferred_doctor_id": doctor,
+                "window_start": tpe(day, "08:30"), "window_end": tpe(day, "12:00")}
+        response = api.post("/api/care-requests", json=body)
+        assert response.status_code == 201, response.text
+        response = api.post("/api/appointments", json={"care_request_id": response.json()["request_id"],
+                                                       "doctor_id": doctor, "slot_id": slots["morning"]})
+        assert response.status_code == 409, response.text   # the doctor is away for that window
+
+        response = mark(tpe(day, "00:00"), tpe(next_day, "00:00"))   # a whole day
+        assert response.status_code == 201, response.text
+        windows.append(response.json()["unavailability"]["unavailability_id"])
+        assert free() == {"morning": False, "afternoon": False}
+
+        for window_id in windows:   # "Available" again
+            assert api.delete(f"/api/resource-unavailabilities/{window_id}").status_code == 204
+        windows = []
+        assert free() == {"morning": True, "afternoon": True}
+    finally:
+        for window_id in windows:
+            api.delete(f"/api/resource-unavailabilities/{window_id}")
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE care_request SET status = 'cancelled' WHERE preferred_doctor_id = :d AND status = 'open'"),
+                         {"d": doctor})
+            conn.execute(text("DELETE FROM doctor_slot WHERE doctor_id = :d"), {"d": doctor})
+        drain(worker)
+
+
 def test_rt_009_010_car_unavailable_visits_are_reassigned_or_offered_alternatives(stack, home_request):
     settings, engine, _, api, worker = stack
     booked = book_home_visit(api, home_request)
