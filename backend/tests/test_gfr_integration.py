@@ -10,7 +10,7 @@ import json
 import os
 from functools import cache
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from threading import Barrier
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -25,6 +25,7 @@ from app.core.config import get_settings
 from app.core.database import create_db_engine
 from app.core.graph import create_graph_driver
 from app.core.security import Principal
+from app.core.timewindows import capacity, window_bounds
 from app.main import create_app
 from app.repositories.postgres.plan_change_repository import PlanChangeRepository
 from app.schemas.enums import Role
@@ -124,8 +125,42 @@ def home_request(stack):
     return request_id, selection(response.json()["options"][0])
 
 
+def fill_window(engine, slot_id: int, places_left: int, keep_free: set[int]) -> list[int]:
+    """Book home visits in the slot's time window directly until `places_left` places are left (other patients
+    than `keep_free`). Returns the filler appointment ids (cancel them afterwards)."""
+    with engine.begin() as conn:
+        slot = conn.execute(text("SELECT doctor_id, starts_at, ends_at, setting, patrol_car_id FROM doctor_slot "
+                                 "WHERE slot_id = :s"), {"s": slot_id}).one()
+        taken = conn.execute(text("SELECT count(*) FROM appointment WHERE slot_id = :s "
+                                  "AND status IN ('requested', 'confirmed', 'done')"), {"s": slot_id}).scalar_one()
+        need = capacity(slot.setting) - places_left - taken
+        patients = conn.execute(text("""
+            SELECT pl.patient_id, pl.location_id FROM patient_location pl
+             WHERE pl.valid_to IS NULL AND pl.is_primary AND pl.patient_id <> ALL(:keep)
+               AND NOT EXISTS (SELECT 1 FROM appointment a WHERE a.patient_id = pl.patient_id
+                                 AND a.status IN ('requested', 'confirmed')
+                                 AND a.scheduled_start < :e AND a.scheduled_end > :s)
+             ORDER BY pl.patient_id LIMIT :n"""),
+            {"keep": list(keep_free), "s": slot.starts_at, "e": slot.ends_at, "n": max(need, 0)}).all()
+        assert len(patients) == max(need, 0), "not enough free patients in the seed to fill the window"
+        return [conn.execute(text("""
+            INSERT INTO appointment (patient_id, doctor_id, patrol_car_id, location_id, slot_id, modality,
+                                     scheduled_start, scheduled_end, status)
+            VALUES (:p, :d, :car, :loc, :slot, 'Offline', :s, :e, 'confirmed') RETURNING appointment_id"""),
+            {"p": p.patient_id, "d": slot.doctor_id, "car": slot.patrol_car_id, "loc": p.location_id, "slot": slot_id,
+             "s": slot.starts_at, "e": slot.ends_at}).scalar_one() for p in patients]
+
+
+def cancel(engine, appointment_ids) -> None:
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE appointment SET status = 'cancelled' WHERE appointment_id = ANY(:ids)"),
+                     {"ids": list(appointment_ids)})
+
+
 @pytest.mark.parametrize("same_patient", [True, False], ids=["same-patient", "different-patients"])
-def test_gfr_009_011_concurrent_bookings_use_one_slot(stack, home_request, same_patient):
+def test_gfr_009_011_concurrent_bookings_for_the_last_place(stack, home_request, same_patient):
+    """Team update 2026-12-20: a window holds several patients. Two bookings race for its last place: one wins
+    (the same patient never gets two places in one window either)."""
     _, engine, _, api, _ = stack
     request_id, choice = home_request
     with engine.begin() as conn:
@@ -137,21 +172,147 @@ def test_gfr_009_011_concurrent_bookings_use_one_slot(stack, home_request, same_
                    specialty_code, preferred_doctor_id, submitted_by
             FROM care_request WHERE request_id = :request_id RETURNING request_id
         """), {"request_id": request_id, "same_patient": same_patient}).scalar_one()
+        patients = set(conn.execute(text("SELECT patient_id FROM care_request WHERE request_id = ANY(:ids)"),
+                                    {"ids": [request_id, second]}).scalars())
+    fillers = fill_window(engine, choice["slot_id"], 1, patients)
     barrier = Barrier(2, timeout=10)
 
     def book(id_):
         barrier.wait()
         return api.post("/api/appointments", json={"care_request_id": id_, **choice})
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(book, [request_id, second]))
-    assert sorted(r.status_code for r in results) == [201, 409], [r.text for r in results]
-    with engine.connect() as conn:
-        assert conn.execute(text("""
-            SELECT count(*) FROM appointment WHERE care_request_id = ANY(:ids)
-        """), {"ids": [request_id, second]}).scalar_one() == 1
-    booked = next(r.json()["appointment_id"] for r in results if r.status_code == 201)
-    assert api.patch(f"/api/appointments/{booked}", json={"status": "cancelled"}).status_code == 200
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(book, [request_id, second]))
+        assert sorted(r.status_code for r in results) == [201, 409], [r.text for r in results]
+        lost = next(r.json() for r in results if r.status_code == 409)
+        assert lost["code"] in ("window_full", "booking_conflict"), lost
+        with engine.connect() as conn:
+            assert conn.execute(text("""
+                SELECT count(*) FROM appointment WHERE care_request_id = ANY(:ids)
+            """), {"ids": [request_id, second]}).scalar_one() == 1
+        booked = next(r.json()["appointment_id"] for r in results if r.status_code == 201)
+        assert api.patch(f"/api/appointments/{booked}", json={"status": "cancelled"}).status_code == 200
+    finally:
+        cancel(engine, fillers)
+
+
+def test_gfr_009_011_a_window_holds_several_patients_until_full(stack, home_request):
+    """Team update 2026-12-20: different patients share one window slot, each gets a queue number in booking
+    order (hospital and remote) or none until the route is planned (home visits); a full window is refused,
+    also by the database itself."""
+    _, engine, _, api, _ = stack
+    request_id, _ = home_request
+    response = api.get(f"/api/care-requests/{request_id}/options")
+    assert response.status_code == 200, response.text
+    with engine.begin() as conn:
+        first_patient = conn.execute(text("SELECT patient_id FROM care_request WHERE request_id = :r"),
+                                     {"r": request_id}).scalar_one()
+
+        def roomy(slot_id):   # two places left, and the first patient has no other booking in the window
+            return conn.execute(text("""
+                SELECT window_capacity(s.setting) - (SELECT count(*) FROM appointment a WHERE a.slot_id = s.slot_id
+                                                       AND a.status IN ('requested', 'confirmed', 'done')) >= 2
+                       AND NOT EXISTS (SELECT 1 FROM appointment a WHERE a.patient_id = :p
+                                         AND a.status IN ('requested', 'confirmed')
+                                         AND a.scheduled_start < s.ends_at AND a.scheduled_end > s.starts_at)
+                  FROM doctor_slot s WHERE s.slot_id = :s"""), {"s": slot_id, "p": first_patient}).scalar_one()
+        # the seed's route demo already fills most of one window, so look for a window with room
+        choice = next((selection(o) for o in response.json()["options"] if roomy(o["slot"]["slot_id"])), None)
+        if choice is None:
+            pytest.skip("No option with two free places in this seed.")
+        slot = conn.execute(text("SELECT starts_at, ends_at, setting FROM doctor_slot WHERE slot_id = :s"),
+                            {"s": choice["slot_id"]}).one()
+        second = conn.execute(text("""
+            INSERT INTO care_request (patient_id, location_id, modality, window_start, window_end,
+                                      specialty_code, preferred_doctor_id, submitted_by)
+            SELECT (SELECT p.patient_id FROM patient p   -- another patient who is free in this window
+                     WHERE p.patient_id <> :first AND NOT EXISTS (
+                           SELECT 1 FROM appointment a WHERE a.patient_id = p.patient_id
+                              AND a.status IN ('requested', 'confirmed') AND a.scheduled_start < :e AND a.scheduled_end > :s)
+                     ORDER BY p.patient_id LIMIT 1),
+                   location_id, modality, window_start, window_end, specialty_code, preferred_doctor_id, submitted_by
+            FROM care_request WHERE request_id = :request_id RETURNING request_id
+        """), {"request_id": request_id, "first": first_patient, "s": slot.starts_at, "e": slot.ends_at}).scalar_one()
+        patients = set(conn.execute(text("SELECT patient_id FROM care_request WHERE request_id = ANY(:ids)"),
+                                    {"ids": [request_id, second]}).scalars())
+    fillers, booked = fill_window(engine, choice["slot_id"], 2, patients), []
+    try:
+        for id_ in (request_id, second):
+            response = api.post("/api/appointments", json={"care_request_id": id_, **choice})
+            assert response.status_code == 201, response.text
+            booked.append(response.json())
+        for appointment in booked:   # both hold the whole window; home visits get a number from the route
+            assert (datetime.fromisoformat(appointment["scheduled_start"]),
+                    datetime.fromisoformat(appointment["scheduled_end"])) == (slot.starts_at, slot.ends_at)
+            assert appointment["time_window"] in ("morning", "afternoon") and appointment["queue_number"] is None
+        response = api.get(f"/api/doctors/{choice['doctor_id']}/slots", params={
+            "starts_from": slot.starts_at.isoformat(), "starts_before": (slot.starts_at + timedelta(minutes=1)).isoformat(),
+            "free_only": "false"})
+        assert response.status_code == 200, response.text
+        [listed] = [s for s in response.json() if s["slot_id"] == choice["slot_id"]]
+        assert (listed["capacity"], listed["booked"], listed["is_free"]) == (capacity(slot.setting), capacity(slot.setting), False)
+        with engine.connect() as conn, conn.begin() as transaction:   # the database refuses a booking past capacity
+            with pytest.raises(Exception, match="window is full"):
+                conn.execute(text("""
+                    INSERT INTO appointment (patient_id, doctor_id, patrol_car_id, location_id, slot_id, modality,
+                                             scheduled_start, scheduled_end, status)
+                    SELECT patient_id, doctor_id, patrol_car_id, location_id, slot_id, modality, scheduled_start,
+                           scheduled_end, 'confirmed' FROM appointment WHERE appointment_id = :a"""),
+                    {"a": booked[0]["appointment_id"]})
+            transaction.rollback()
+    finally:
+        cancel(engine, fillers + [a["appointment_id"] for a in booked])
+
+
+def test_gfr_011_hospital_queue_numbers_follow_booking_order(stack):
+    """Team update 2026-12-20: hospital and remote bookings of one window are numbered in booking order;
+    a cancellation closes the gap, and "now serving" is the lowest number still waiting."""
+    settings, engine, _, api, worker = stack
+    day = datetime.now(settings.tz).date() + timedelta(days=5)
+    start, end = window_bounds(day, "afternoon", settings.tz)
+    with engine.begin() as conn:
+        specialty, clinic = conn.execute(text(
+            "SELECT specialty_code, clinic_id FROM doctor ORDER BY doctor_id LIMIT 1")).one()
+        doctor = conn.execute(text("""
+            INSERT INTO doctor (full_name, license_no, specialty_code, clinic_id, practice_area_id)
+            VALUES ('Queue doctor', 'queue-' || to_char(clock_timestamp(), 'HH24MISSUS'), :specialty, :clinic, NULL)
+            RETURNING doctor_id"""), {"specialty": specialty, "clinic": clinic}).scalar_one()
+        slot = conn.execute(text("""
+            INSERT INTO doctor_slot (doctor_id, starts_at, ends_at, slot_type, setting)
+            VALUES (:doctor, :start, :end, 'regular', 'hospital') RETURNING slot_id"""),
+            {"doctor": doctor, "start": start, "end": end}).scalar_one()
+        patients = conn.execute(text("""
+            SELECT p.patient_id FROM patient p
+             WHERE NOT EXISTS (SELECT 1 FROM appointment a WHERE a.patient_id = p.patient_id
+                                 AND a.status IN ('requested', 'confirmed')
+                                 AND a.scheduled_start < :e AND a.scheduled_end > :s)
+             ORDER BY p.patient_id LIMIT 3"""), {"s": start, "e": end}).scalars().all()
+    drain(worker)
+    booked = []
+    try:
+        for patient_id in patients:
+            body = {"patient_id": patient_id, "modality": "Hospital", "specialty_code": specialty,
+                    "preferred_doctor_id": doctor, "window_start": start.isoformat(), "window_end": end.isoformat()}
+            response = api.post("/api/care-requests", json=body)
+            assert response.status_code == 201, response.text
+            response = api.post("/api/appointments", json={"care_request_id": response.json()["request_id"],
+                                                           "doctor_id": doctor, "slot_id": slot})
+            assert response.status_code == 201, response.text
+            booked.append(response.json()["appointment_id"])
+        numbers = [api.get(f"/api/appointments/{a}").json() for a in booked]
+        assert [(a["time_window"], a["queue_number"], a["now_serving"]) for a in numbers] == [
+            ("afternoon", 1, 1), ("afternoon", 2, 1), ("afternoon", 3, 1)]
+        assert api.patch(f"/api/appointments/{booked[0]}", json={"status": "cancelled"}).status_code == 200
+        numbers = [api.get(f"/api/appointments/{a}").json() for a in booked]
+        assert numbers[0]["queue_number"] is None   # cancelled: no place in the queue
+        assert [(a["queue_number"], a["now_serving"]) for a in numbers[1:]] == [(1, 1), (2, 1)]
+    finally:
+        cancel(engine, booked)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE appointment SET slot_id = NULL WHERE slot_id = :s"), {"s": slot})
+            conn.execute(text("DELETE FROM doctor_slot WHERE slot_id = :s"), {"s": slot})
+        drain(worker)
 
 
 def test_gfr_011_reschedule_rolls_back_after_replacement_insert(stack, home_request, monkeypatch):
@@ -228,7 +389,7 @@ def test_gfr_010_011_alternatives_and_reschedule_skip_started_slots(stack, home_
 
         response = api.patch(f"/api/appointments/{appointment_id}", json=selection(first))
         assert response.status_code == 409, response.text
-        assert response.json()["code"] == "slot_in_past"
+        assert response.json()["code"] == "window_started"   # home visits: not once the window has started
     finally:
         monkeypatch.undo()
         assert api.patch(f"/api/appointments/{appointment_id}", json={"status": "cancelled"}).status_code == 200
@@ -259,7 +420,7 @@ def test_gfr_010_011_options_and_booking_skip_started_slots(stack, home_request,
 
     response = api.post("/api/appointments", json={"care_request_id": request_id, **selection(first)})
     assert response.status_code == 409, response.text
-    assert response.json()["code"] == "slot_in_past"
+    assert response.json()["code"] == "window_started"   # home visits: not once the window has started
     with engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM appointment WHERE care_request_id = :id"),
                             {"id": request_id}).scalar_one() == 0
@@ -729,22 +890,28 @@ def test_fr_v3_emergency_alerts_entered_by_admin_or_doctor(stack):
 
 
 def test_fr_v3_home_visit_hours_name_one_doctor_per_car(stack):
+    """ADM-002: home-visit hours name the car, and a car carries one doctor at a time. Team update 2026-12-20:
+    regular hours are a whole time window, and each becomes one slot."""
     settings, engine, _, api, _ = stack
-    with engine.connect() as conn:
-        first, second = conn.execute(text("SELECT doctor_id FROM doctor ORDER BY doctor_id LIMIT 2")).scalars()
-        car = conn.execute(text("SELECT min(patrol_car_id) FROM patrol_car")).scalar_one()
-        weekday = conn.execute(text("""
-            SELECT d FROM generate_series(0, 6) AS d
-            WHERE NOT EXISTS (SELECT 1 FROM doctor_availability a WHERE a.doctor_id IN (:a, :b) AND a.day_of_week = d
-                                AND a.start_time < '03:00' AND a.end_time > '02:00')
-            LIMIT 1
-        """), {"a": first, "b": second}).scalar_one_or_none()
-    if weekday is None:
-        pytest.skip("Both doctors already work 02:00-03:00 every day in this seed.")
-    hours = {"day_of_week": weekday, "start_time": "02:00", "end_time": "03:00",
+    with engine.begin() as conn:   # two doctors and a car of their own, so the seed's hours don't matter
+        specialty, clinic = conn.execute(text(
+            "SELECT specialty_code, clinic_id FROM doctor ORDER BY doctor_id LIMIT 1")).one()
+        first, second = (conn.execute(text("""
+            INSERT INTO doctor (full_name, license_no, specialty_code, clinic_id, practice_area_id)
+            VALUES (:name, :name || to_char(clock_timestamp(), 'HH24MISSUS'), :specialty, :clinic, NULL)
+            RETURNING doctor_id"""), {"name": f"ADM-002 doctor {k}", "specialty": specialty, "clinic": clinic}).scalar_one()
+            for k in (1, 2))
+        car = conn.execute(text("""
+            INSERT INTO patrol_car (plate_number, vehicle_model, status)
+            VALUES ('ADM2-' || to_char(clock_timestamp(), 'HH24MISSUS'), 'test van', 'idle') RETURNING patrol_car_id
+        """)).scalar_one()
+    weekday = 3
+    hours = {"day_of_week": weekday, "start_time": "08:30", "end_time": "12:00",
              "setting": "home_visit", "patrol_car_id": car}
     assert api.post(f"/api/doctors/{first}/availabilities",
                     json=hours | {"patrol_car_id": None}).status_code == 422
+    response = api.post(f"/api/doctors/{first}/availabilities", json=hours | {"start_time": "09:00"})
+    assert response.status_code == 422 and "time window" in response.text, response.text   # not a whole window
     response = api.post(f"/api/doctors/{first}/availabilities", json=hours)
     assert response.status_code == 201, response.text
     created = response.json()
@@ -755,11 +922,11 @@ def test_fr_v3_home_visit_hours_name_one_doctor_per_car(stack):
         with engine.connect() as conn, conn.begin() as transaction:
             generate_slots(conn, settings.tz.key)
             slots = conn.execute(text("""
-                SELECT DISTINCT setting, patrol_car_id FROM doctor_slot
-                WHERE doctor_id = :d AND extract(dow FROM starts_at AT TIME ZONE :tz) = :dow
-                  AND (starts_at AT TIME ZONE :tz)::time >= '02:00' AND (ends_at AT TIME ZONE :tz)::time <= '03:00'
+                SELECT DISTINCT setting, patrol_car_id, (starts_at AT TIME ZONE :tz)::time AS starts,
+                       (ends_at AT TIME ZONE :tz)::time AS ends
+                  FROM doctor_slot WHERE doctor_id = :d AND extract(dow FROM starts_at AT TIME ZONE :tz) = :dow
             """), {"d": first, "tz": settings.tz.key, "dow": weekday}).all()
-            assert [tuple(row) for row in slots] == [("home_visit", car)]
+            assert [tuple(row) for row in slots] == [("home_visit", car, time(8, 30), time(12, 0))]   # one slot per window
             transaction.rollback()
     finally:
         api.delete(f"/api/doctors/{first}/availabilities/{created['availability_id']}")
@@ -831,11 +998,20 @@ def test_rt_008_012_doctor_unavailable_patient_accepts_alternative(stack, home_r
     assert doctor_user and patient_user, "the seed gives every doctor and this patient a login"
     doctor = user_headers(settings, doctor_user, Role.doctor, doctor_id=doctor_id)
     patient = user_headers(settings, patient_user, Role.patient, patient_id=patient_id)
-    start = datetime.fromisoformat(booked["scheduled_start"]) - timedelta(minutes=5)
+    # team update 2026-12-20: a doctor is unavailable for whole time windows, here the booked one
     window = {"resource_type": "doctor", "resource_id": doctor_id, "reason": "sick leave",
-              "starts_at": start.isoformat(), "ends_at": (start + timedelta(minutes=40)).isoformat()}
+              "starts_at": booked["scheduled_start"], "ends_at": booked["scheduled_end"]}
     assert api.post("/api/resource-unavailabilities", json=window | {"resource_id": doctor_id + 1},
                     headers=doctor).status_code == 403
+    part = window | {"ends_at": (datetime.fromisoformat(booked["scheduled_start"]) + timedelta(minutes=40)).isoformat()}
+    response = api.post("/api/resource-unavailabilities", json=part, headers=doctor)   # part of a window only
+    assert response.status_code == 422 and response.json()["code"] == "not_a_time_window", response.text
+    with engine.connect() as conn, conn.begin() as transaction:   # the database refuses it too
+        with pytest.raises(Exception, match="resource_unavailability_doctor_window_check"):
+            conn.execute(text("INSERT INTO resource_unavailability (doctor_id, starts_at, ends_at, reason, created_by) "
+                              "VALUES (:d, :s, :e, 'test', :u)"),
+                         {"d": doctor_id, "s": part["starts_at"], "e": part["ends_at"], "u": doctor_user})
+        transaction.rollback()
     response = api.post("/api/resource-unavailabilities", json=window, headers=doctor)
     assert response.status_code == 201, response.text
     created = response.json()
@@ -966,11 +1142,11 @@ def test_gfr_013_emergency_doctor_rides_in_the_dispatched_car(stack):
             VALUES (2, :d, :car, :loc, :slot, 'Offline', :s, :e, 'confirmed') RETURNING appointment_id"""),
             {"d": car_doctor, "car": car, "loc": location, "slot": slot,
              "s": now + timedelta(minutes=10), "e": now + timedelta(minutes=25)}).scalar_one()
-        # other_doctor is on duty now (weekly hours), not in a car
+        # other_doctor is on duty now (on-call hours: regular hours are only the two booking windows), not in a car
         local = now.astimezone(settings.tz)
         hours = conn.execute(text("""
             INSERT INTO doctor_availability (doctor_id, day_of_week, start_time, end_time, slot_type)
-            VALUES (:d, :dow, '00:00', '23:59:59', 'regular') RETURNING availability_id"""),
+            VALUES (:d, :dow, '00:00', '23:59:59', 'emergency') RETURNING availability_id"""),
             {"d": other_doctor, "dow": local.isoweekday() % 7}).scalar_one()
     drain(worker)
     response = api.post("/api/emergency-alerts", json={
@@ -985,7 +1161,8 @@ def test_gfr_013_emergency_doctor_rides_in_the_dispatched_car(stack):
         assert response.status_code == 200, response.text
         candidates = response.json()["candidates"]
         assert candidates[0]["doctor"]["doctor_id"] == car_doctor and candidates[0]["rides_in_car"]
-        assert booking in candidates[0]["bookings_to_move"]
+        # team update 2026-12-20: the car's own home visits are not moved, they stay on its route (RT-007)
+        assert booking not in candidates[0]["bookings_to_move"]
         assert other_doctor in {c["doctor"]["doctor_id"] for c in candidates if not c["rides_in_car"]}
 
         response = api.post(f"/api/emergency-alerts/{alert_id}/doctor-assignment",
@@ -997,8 +1174,8 @@ def test_gfr_013_emergency_doctor_rides_in_the_dispatched_car(stack):
         moved = assigned["moved"]
         assert (urgent["doctor"]["doctor_id"], urgent["patrol_car"]["patrol_car_id"], urgent["triage_level"],
                 urgent["modality"], urgent["status"]) == (car_doctor, car, 1, "Offline", "confirmed")
-        assert booking in assigned["moved_appointment_ids"]
-        assert api.get(f"/api/appointments/{booking}").json()["status"] in ("rescheduled", "cancelled")
+        assert booking not in assigned["moved_appointment_ids"]
+        assert api.get(f"/api/appointments/{booking}").json()["status"] == "confirmed"
         alert = api.get(f"/api/emergency-alerts/{alert_id}").json()
         assert (alert["status"], alert["assigned_doctor_id"], alert["appointment_id"]) == ("dispatched", car_doctor, urgent_id)
         again = api.post(f"/api/emergency-alerts/{alert_id}/doctor-assignment",

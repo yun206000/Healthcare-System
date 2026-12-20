@@ -6,7 +6,9 @@ Patients book a time window, not an exact time:
 * each regular doctor slot is one whole window (one slot per doctor per window);
 * per doctor and window: at most 10 hospital + remote appointments, or 5 home visits;
 * a queue number orders the patients of one window. Hospital and remote: booking order.
-  Home visits: the route's visit order, so they get a number only once the route is planned.
+  Home visits: the route's visit order, so they get a number only once the route is planned;
+* a doctor is unavailable (RT-008) for whole windows: from a window's start to a window's end, or for
+  whole days (midnight to midnight, e.g. an on-call doctor's night).
 
 The database enforces the same limits (`check_window_capacity`, `renumber_window_queue` triggers in
 design/model.py); these constants keep the backend's messages and queries in step with it.
@@ -56,3 +58,14 @@ def window_bounds(day: date, name: str, tz: ZoneInfo) -> tuple[datetime, datetim
 
 def visit_duration() -> timedelta:
     return timedelta(minutes=HOME_VISIT_MINUTES)
+
+
+UNAVAILABLE_FROM = frozenset({time(0, 0)} | {start for start, _ in WINDOWS.values()})   # 00:00, 08:30, 13:30
+UNAVAILABLE_UNTIL = frozenset({time(0, 0)} | {end for _, end in WINDOWS.values()})     # 00:00, 12:00, 17:00
+
+
+def whole_windows(starts_at: datetime, ends_at: datetime, tz: ZoneInfo) -> bool:
+    """RT-008: a doctor's unavailability starts where a window (or a day) starts and ends where a window (or a
+    day) ends (same rule as the `resource_unavailability_doctor_window_check` constraint)."""
+    return (starts_at.astimezone(tz).time() in UNAVAILABLE_FROM
+            and ends_at.astimezone(tz).time() in UNAVAILABLE_UNTIL)

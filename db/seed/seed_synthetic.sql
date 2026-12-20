@@ -646,7 +646,7 @@ INSERT INTO car_equipment (patrol_car_id, equipment_id, quantity, expiration_dat
   (7, 2, 1, pg_temp.day(-10), 'expired');
 
 INSERT INTO resource_unavailability (unavailability_id, doctor_id, patrol_car_id, crew_member_id, starts_at, ends_at, reason, created_by) VALUES
-  (1, 9, NULL, NULL, pg_temp.ts(1,'08:00'), pg_temp.ts(1,'20:00'), 'Sick leave', 1),
+  (1, 9, NULL, NULL, pg_temp.ts(1,'08:30'), pg_temp.ts(1,'17:00'), 'Sick leave', 1),
   (2, NULL, 6, NULL, pg_temp.ts(0,'07:00'), pg_temp.ts(2,'07:00'), 'Engine warning light; vehicle at the garage', 1),
   (3, NULL, NULL, 4, pg_temp.ts(3,'08:00'), pg_temp.ts(3,'18:00'), 'Annual leave (still on the car 2 roster: conflict to resolve)', 1);
 

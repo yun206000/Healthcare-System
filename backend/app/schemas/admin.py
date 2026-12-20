@@ -6,6 +6,7 @@ from ipaddress import IPv4Address, IPv6Address
 
 from pydantic import AwareDatetime, EmailStr, Field, SecretStr, model_validator
 
+from app.core.timewindows import WINDOWS
 from app.schemas.common import ApiModel, ApiRequest, DayOfWeek, Id, PageQuery, Point, TimeWindowRequest
 from app.schemas.enums import AuthEvent, CrewRole, CrewStatus, EquipmentStatus, PatrolCarStatus, Role, SlotSetting, SlotType
 
@@ -85,9 +86,10 @@ class DoctorFilter(PageQuery):
 
 class DoctorAvailabilityCreate(ApiRequest):
     day_of_week: DayOfWeek
-    start_time: time
-    end_time: time
-    slot_type: SlotType = SlotType.regular
+    start_time: time = Field(description="Regular hours: 08:30 (morning window) or 13:30 (afternoon window).")
+    end_time: time = Field(description="Regular hours: 12:00 (morning window) or 17:00 (afternoon window).")
+    slot_type: SlotType = Field(default=SlotType.regular,
+                                description="regular: one whole time window. emergency: on-call hours, any times.")
     setting: SlotSetting = Field(
         default=SlotSetting.hospital,
         description="hospital: hospital appointments and remote diagnosis. home_visit: the doctor rides in patrol_car_id.",
@@ -98,6 +100,9 @@ class DoctorAvailabilityCreate(ApiRequest):
     def _check_times(self):
         if self.end_time <= self.start_time:
             raise ValueError("end_time must be after start_time")
+        # team update 2026-12-20: patients book a time window, so regular hours are exactly one window
+        if self.slot_type == SlotType.regular and (self.start_time, self.end_time) not in WINDOWS.values():
+            raise ValueError("regular hours must be a whole time window: 08:30-12:00 (morning) or 13:30-17:00 (afternoon)")
         if (self.setting == SlotSetting.home_visit) != (self.patrol_car_id is not None):
             raise ValueError("patrol_car_id is required for home_visit hours and not allowed for hospital hours")
         return self

@@ -26,7 +26,8 @@ What the data covers (SY-005 and the demo queries); `--check` verifies each item
 * four patrol areas and three practice areas in Hsinchu City, with the hospital (one, where all
   doctors work), depots and homes;
 * 40 patients across the areas, including minors with guardians, elderly patients and one who moved;
-* 10 doctors with weekly availability and 30-minute slots for the next 14 days; 5 patrol cars with
+* 10 doctors with weekly hours in the two booking windows (morning 08:30-12:00, afternoon 13:30-17:00;
+  one slot per window, 30-minute slots for on-call hours) for the next 14 days; 5 patrol cars with
   crew shifts and equipment (one broken, one expired);
 * overlapping patrol schedules (East, 12:00-16:00), uncovered areas and times on the demo day
   (SD-006), and unavailable doctor, car and nurse windows that conflict with bookings (GFR-009);
@@ -71,6 +72,7 @@ from app.core.database import create_db_engine  # noqa: E402
 from app.core.security import hash_password  # noqa: E402
 from app.core.storage import EvidenceStore  # noqa: E402
 from app.core.timeutils import postgres_day_of_week  # noqa: E402
+from app.core.timewindows import window_at, window_bounds  # noqa: E402
 
 SAMPLE_MEDIA = Path(__file__).resolve().parent / "sample_media"
 WEEKDAYS = (1, 2, 3, 4, 5)  # PostgreSQL DOW: 0 = Sunday
@@ -112,19 +114,20 @@ EQUIPMENT_NAMES = {
     "ecg": "12-lead ECG monitor", "bp_monitor": "Blood pressure monitor", "pediatric_kit": "Pediatric kit",
     "oxygen": "Oxygen cylinder", "aed": "Defibrillator (AED)", "wound_care": "Wound care kit",
 }
-FULL_DAY = [("09:00", "12:00", "regular"), ("14:00", "17:00", "regular")]
+# Team update 2026-12-20: regular hours are the two booking windows, the same for every doctor.
+FULL_DAY = [("08:30", "12:00", "regular"), ("13:30", "17:00", "regular")]
 # specialty, practice area (home visits), weekly availability: [(days, start, end, slot type)]
 DOCTORS: list[tuple[str, str, list[tuple[tuple[int, ...], str, str, str]]]] = [
     ("GEN", "east_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("IM", "east_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("PED", "citywide", [((1, 3, 5), *slot) for slot in FULL_DAY]),
     ("GER", "west_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
-    ("CARD", "citywide", [(WEEKDAYS, "09:00", "12:00", "regular"), (WEEKDAYS, "18:00", "20:00", "emergency")]),
+    ("CARD", "citywide", [(WEEKDAYS, *FULL_DAY[0]), (WEEKDAYS, "18:00", "20:00", "emergency")]),
     ("GEN", "west_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
     ("REHAB", "citywide", [((2, 4), *slot) for slot in FULL_DAY]),
     ("IM", "west_side", [(WEEKDAYS, *slot) for slot in FULL_DAY]),
-    ("PED", "east_side", [(WEEKDAYS, "09:00", "12:00", "regular")]),
-    ("GER", "citywide", [(WEEKDAYS, "13:00", "17:00", "regular")]),
+    ("PED", "east_side", [(WEEKDAYS, *FULL_DAY[0])]),
+    ("GER", "citywide", [(WEEKDAYS, *FULL_DAY[1])]),
 ]
 # RD-004 (FR v4): in person at the hospital or the home visit; an ID document on the video call.
 IDENTITY_CHECKS = {
@@ -250,7 +253,8 @@ class PatientInfo:
 
 @dataclass
 class Calendar:
-    """Booked intervals per doctor and car, so requested/confirmed bookings never overlap (schema EXCLUDE)."""
+    """Planned visit times per doctor and car, so the demo bookings are spread over the day. A booking holds
+    its whole time window in the database (team update 2026-12-20); the window's capacity is checked there."""
 
     busy: dict[tuple[str, int], list[tuple[datetime, datetime]]] = field(default_factory=lambda: defaultdict(list))
 
@@ -496,7 +500,10 @@ class Seeder:
                 if row["w"] != dow:
                     continue
                 start, end = at(day, row["s"], self.tz), at(day, row["e"], self.tz)
-                while start + timedelta(minutes=SLOT_MINUTES) <= end:
+                if row["t"] == "regular":   # one slot per time window, shared by its patients (team update 2026-12-20)
+                    slot_rows.append({"d": row["d"], "s": start, "e": end, "t": row["t"]})
+                    continue
+                while start + timedelta(minutes=SLOT_MINUTES) <= end:   # on-call hours: 30-minute slots
                     slot_rows.append({"d": row["d"], "s": start, "e": start + timedelta(minutes=SLOT_MINUTES), "t": row["t"]})
                     start += timedelta(minutes=SLOT_MINUTES)
         self.run("INSERT INTO doctor_slot (doctor_id, starts_at, ends_at, slot_type) VALUES (:d, :s, :e, :t)", slot_rows)
@@ -530,7 +537,7 @@ class Seeder:
         admin = self.ids["user"]["admin"]
         # Demo-day conflicts (GFR-009, RT-008, RT-009): a doctor at a conference, a car in maintenance, a sick nurse.
         unavailable = [
-            ("doctor_id", self.doctors[1]["doctor_id"], "13:00", "17:00", "Medical conference"),
+            ("doctor_id", self.doctors[1]["doctor_id"], "13:30", "17:00", "Medical conference"),   # a whole window
             ("patrol_car_id", self.ids["car"]["SYN-2002"], "16:00", "20:00", "Scheduled maintenance"),
             ("crew_member_id", self.ids["crew"]["nurse2"], "13:00", "17:00", "Sick leave"),
         ]
@@ -542,8 +549,15 @@ class Seeder:
             )
 
     # ---- appointments
+    def _window(self, start: datetime) -> tuple[datetime, datetime] | None:
+        """The booking window that holds `start` (morning 08:30-12:00, afternoon 13:30-17:00), or None."""
+        name = window_at(start, self.tz)
+        return window_bounds(start.astimezone(self.tz).date(), name, self.tz) if name else None
+
     def _doctor_slot(self, doctor: dict[str, Any], start: datetime) -> int | None:
-        return self.slots.get((doctor["doctor_id"], start))
+        """The doctor's slot for a visit at `start`: the slot of its time window."""
+        window = self._window(start)
+        return self.slots.get((doctor["doctor_id"], window[0] if window else start))
 
     def _doctor_unavailable(self, doctor: dict[str, Any], start: datetime, end: datetime) -> bool:
         window = self.ids["unavailable"].get(("doctor_id", doctor["doctor_id"]))
@@ -577,6 +591,8 @@ class Seeder:
     def _book(self, patient: PatientInfo, doctor: dict[str, Any], start: datetime, modality: str,
               car_id: int | None, status: str, request_status: str = "booked") -> int:
         end = start + VISIT
+        # the booking holds its whole time window; the database sets time_window and the queue number
+        booked = self._window(start) or (start, end)
         place = self.place_of(patient, modality)
         request_id = self.one(
             "INSERT INTO care_request (patient_id, location_id, modality, window_start, window_end, specialty_code,"
@@ -589,7 +605,7 @@ class Seeder:
             " scheduled_start, scheduled_end, status, video_link)"
             " VALUES (:p, :d, :c, :l, :sl, :r, :m, :s, :e, :st, :v) RETURNING appointment_id",
             p=patient.patient_id, d=doctor["doctor_id"], c=car_id, l=place, sl=self._doctor_slot(doctor, start),
-            r=request_id, m=modality, s=start, e=end, st=status, v=self.video_link(modality),
+            r=request_id, m=modality, s=booked[0], e=booked[1], st=status, v=self.video_link(modality),
         )
         if status in ("requested", "confirmed"):
             self.demo_patients.add(patient.patient_id)
@@ -605,7 +621,7 @@ class Seeder:
         for patient in self.patients[:-1]:  # the last patient's account is deactivated
             by_area[patient.area].append(patient)
         day = self.demo_day
-        east_gen = self.doctors[0]  # GEN, east side: fully booked 09:00-10:00 (GFR-009 conflict below)
+        east_gen = self.doctors[0]  # GEN, east side: two remote calls 09:00-10:00 (the open request below prefers this doctor)
         remote_patients = iter(by_area["east"][6:] + by_area["north"][6:])
         self.ids["remote_demo"] = []
         for clock_time in ("09:00", "09:30"):
@@ -614,7 +630,7 @@ class Seeder:
 
         visit_times = {
             "east": ["09:00", "10:00", "11:00", "14:00", "15:00", "16:00"],
-            "north": ["09:00", "10:00", "11:00", "13:00"],
+            "north": ["09:00", "10:00", "11:00", "13:30"],   # inside the two windows (no hours over lunch)
             "xiangshan": ["09:30", "10:30", "14:30", "15:30", "16:30"],
             "science_park": ["10:00", "15:00"],
         }

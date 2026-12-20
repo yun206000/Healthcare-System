@@ -180,7 +180,8 @@ CREATE TABLE resource_unavailability (  -- -> Neo4j node :Unavailability
   created_by INT NOT NULL REFERENCES app_user,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK (num_nonnulls(doctor_id, patrol_car_id, crew_member_id) = 1),
-  CHECK (ends_at > starts_at)
+  CHECK (ends_at > starts_at),
+  CONSTRAINT resource_unavailability_doctor_window_check CHECK (doctor_id IS NULL OR ((starts_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '08:30', '13:30') AND (ends_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '12:00', '17:00')))
 );
 
 CREATE TABLE patrol_schedule (  -- -> Neo4j rel :COVERS

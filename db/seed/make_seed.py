@@ -885,8 +885,9 @@ destruction_logs = [dict(record_type='diagnosis', record_id=900001, file_sha256=
                          method='Row deleted; linked evidence files crypto-shredded (key destroyed) and overwritten')]
 
 # ============================================================ real-time: unavailability, traffic, notifications, plan changes
+# Team update 2026-12-20: a doctor is unavailable for whole time windows (here both, 08:30-17:00); cars and crew any times.
 unavail = [
-    dict(unavailability_id=1, doctor_id=sick_doc, patrol_car_id=None, crew_member_id=None, starts_at=T(1, 480), ends_at=T(1, 1200), reason='Sick leave', created_by=ADMIN),
+    dict(unavailability_id=1, doctor_id=sick_doc, patrol_car_id=None, crew_member_id=None, starts_at=T(1, WINDOWS[0][0]), ends_at=T(1, WINDOWS[1][1]), reason='Sick leave', created_by=ADMIN),
     dict(unavailability_id=2, doctor_id=None, patrol_car_id=6, crew_member_id=None, starts_at=T(0, 420), ends_at=T(2, 420), reason='Engine warning light; vehicle at the garage', created_by=ADMIN),
     dict(unavailability_id=3, doctor_id=None, patrol_car_id=None, crew_member_id=4, starts_at=T(3, 480), ends_at=T(3, 1080), reason='Annual leave (still on the car 2 roster: conflict to resolve)', created_by=ADMIN),
 ]

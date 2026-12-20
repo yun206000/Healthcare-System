@@ -3,13 +3,18 @@
 --   * one regular doctor_slot per doctor per window;
 --   * per doctor and window at most 10 hospital + remote appointments, or 5 home visits;
 --   * appointment.time_window + appointment.queue_number (hospital/remote: booking order;
---     home visits: route order, set when the route is planned).
+--     home visits: route order, set when the route is planned);
+--   * a doctor is unavailable for whole windows (or whole days); cars and crew for any times.
 -- design/schema_tables.sql already has all of this for new databases. Apply this once to a database
 -- that exists (such as the team's shared Supabase), as the database owner:
 --   psql "<POSTGRES_URI>" -v ON_ERROR_STOP=1 -f db/migrations/v2_time_windows.sql
 -- It changes the schema and converts the data that is there: weekly hours become whole windows,
--- the 30-minute slots of each doctor, day and window merge into one window slot, and appointments
--- take their window's times and a queue number. Reloading the seed afterwards gives the same result.
+-- the 30-minute slots of each doctor, day and window merge into one window slot, appointments
+-- take their window's times and a queue number, and doctor unavailability grows to the whole windows
+-- it touches. The data is converted, not replaced: the new db/seed/seed_synthetic.sql also changes some
+-- demo stories (lunch on-call hours, depot stops on routes, the stored emergency), so reload the seed to
+-- get exactly those. Checked 2026-12-20 on a copy of the previous seed: every slot booking takes its
+-- window, no window is over capacity, and a second run changes nothing.
 -- Neo4j follows through the outbox when the outbox worker runs (or run a full graph sync).
 -- Safe to run twice: the second time changes nothing.
 BEGIN;
@@ -174,5 +179,35 @@ END $$;
 DROP TRIGGER IF EXISTS appointment_queue ON appointment;
 CREATE TRIGGER appointment_queue AFTER INSERT OR UPDATE OF slot_id, status ON appointment
   FOR EACH ROW EXECUTE FUNCTION renumber_window_queue();
+
+-- 7. doctor unavailability: whole windows (from 08:30 or 13:30 to 12:00 or 17:00) or whole days. A row
+--    becomes the windows it touches; a row that touches none (an on-call night) becomes whole days.
+WITH touched AS (
+  SELECT u.unavailability_id, min(w.ws) AS new_start, max(w.we) AS new_end
+    FROM resource_unavailability u
+   CROSS JOIN LATERAL generate_series((u.starts_at AT TIME ZONE 'Asia/Taipei')::date,
+                                      (u.ends_at AT TIME ZONE 'Asia/Taipei')::date, interval '1 day') AS d(day)
+   CROSS JOIN LATERAL (VALUES (time '08:30', time '12:00'), (time '13:30', time '17:00')) AS win(s, e)
+   CROSS JOIN LATERAL (SELECT (d.day::date + win.s) AT TIME ZONE 'Asia/Taipei' AS ws,
+                              (d.day::date + win.e) AT TIME ZONE 'Asia/Taipei' AS we) AS w
+   WHERE u.doctor_id IS NOT NULL AND w.ws < u.ends_at AND w.we > u.starts_at
+     AND NOT ((u.starts_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '08:30', '13:30')
+              AND (u.ends_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '12:00', '17:00'))
+   GROUP BY u.unavailability_id
+)
+UPDATE resource_unavailability u SET starts_at = t.new_start, ends_at = t.new_end, updated_at = now()
+  FROM touched t WHERE u.unavailability_id = t.unavailability_id;
+UPDATE resource_unavailability
+   SET starts_at = date_trunc('day', starts_at AT TIME ZONE 'Asia/Taipei') AT TIME ZONE 'Asia/Taipei',
+       ends_at = CASE WHEN (ends_at AT TIME ZONE 'Asia/Taipei')::time = '00:00' THEN ends_at
+                      ELSE (date_trunc('day', ends_at AT TIME ZONE 'Asia/Taipei') + interval '1 day') AT TIME ZONE 'Asia/Taipei' END,
+       updated_at = now()
+ WHERE doctor_id IS NOT NULL
+   AND NOT ((starts_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '08:30', '13:30')
+            AND (ends_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '12:00', '17:00'));
+ALTER TABLE resource_unavailability DROP CONSTRAINT IF EXISTS resource_unavailability_doctor_window_check;
+ALTER TABLE resource_unavailability ADD CONSTRAINT resource_unavailability_doctor_window_check CHECK (doctor_id IS NULL OR
+  ((starts_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '08:30', '13:30')
+   AND (ends_at AT TIME ZONE 'Asia/Taipei')::time IN ('00:00', '12:00', '17:00')));
 
 COMMIT;
