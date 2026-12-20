@@ -137,8 +137,7 @@ class AuthService:
         self._users.log_auth_event(username, user_id, AuthEvent.login_failed.value, ip_address)
         self._session.commit()
 
-    @staticmethod
-    def _read(principal: Principal) -> CurrentUserRead:
+    def _read(self, principal: Principal) -> CurrentUserRead:
         return CurrentUserRead(
             user_id=principal.user_id,
             username=principal.username,
@@ -146,4 +145,5 @@ class AuthService:
             patient_id=principal.patient_id,
             doctor_id=principal.doctor_id,
             crew_member_id=principal.crew_member_id,
+            full_name=self._users.full_name(principal.patient_id, principal.doctor_id, principal.crew_member_id),
         )

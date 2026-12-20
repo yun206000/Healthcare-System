@@ -214,7 +214,7 @@
           "Auth"
         ],
         "summary": "Return the authenticated user and the patient/doctor/crew record it is linked to",
-        "description": "**Requirements:** SY-002\n\n**Roles:** any authenticated user",
+        "description": "`full_name` is the name on that record, for the top bar; it is null for admin and custodian\naccounts, which have none. A crew member cannot read crew records, so this is where the app\ngets their name. The login and sign-up answers carry the same `user`.\n\n**Requirements:** SY-002\n\n**Roles:** any authenticated user",
         "operationId": "get_me",
         "responses": {
           "200": {
@@ -18542,6 +18542,18 @@
               }
             ],
             "title": "Crew Member Id"
+          },
+          "full_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Full Name",
+            "description": "The name on the linked patient, doctor or crew record, for the top bar; null for admin and custodian accounts."
           }
         },
         "type": "object",

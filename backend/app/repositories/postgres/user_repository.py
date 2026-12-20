@@ -30,6 +30,17 @@ class UserRepository(PostgresRepository):
             {"username": username},
         ).first()
 
+    def full_name(self, patient_id: int | None, doctor_id: int | None, crew_member_id: int | None) -> str | None:
+        """The name on the patient, doctor or crew record the account is linked to (none for admin and custodian)."""
+        return self.session.execute(
+            text("""
+                SELECT coalesce((SELECT full_name FROM patient WHERE patient_id = :patient_id),
+                                (SELECT full_name FROM doctor WHERE doctor_id = :doctor_id),
+                                (SELECT full_name FROM crew_member WHERE crew_member_id = :crew_member_id))
+            """),
+            {"patient_id": patient_id, "doctor_id": doctor_id, "crew_member_id": crew_member_id},
+        ).scalar_one()
+
     def username_taken(self, username: str) -> bool:
         return self.session.execute(
             text("SELECT EXISTS (SELECT 1 FROM app_user WHERE username = :username)"), {"username": username}

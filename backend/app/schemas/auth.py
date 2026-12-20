@@ -20,6 +20,10 @@ class CurrentUserRead(ApiModel):
     patient_id: int | None = None
     doctor_id: int | None = None
     crew_member_id: int | None = None
+    full_name: str | None = Field(
+        default=None,
+        description="The name on the linked patient, doctor or crew record, for the top bar; null for admin and custodian accounts.",
+    )
 
 
 class TokenResponse(ApiModel):

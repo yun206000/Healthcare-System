@@ -72,5 +72,10 @@ def logout(request: Request, principal: CurrentPrincipal, service: Service) -> N
 
 @router.get("/me", dependencies=[allow()], responses=problem_responses(401))
 def get_me(principal: CurrentPrincipal, service: Service) -> CurrentUserRead:
-    """Return the authenticated user and the patient/doctor/crew record it is linked to. (SY-002)"""
+    """Return the authenticated user and the patient/doctor/crew record it is linked to. (SY-002)
+
+    `full_name` is the name on that record, for the top bar; it is null for admin and custodian
+    accounts, which have none. A crew member cannot read crew records, so this is where the app
+    gets their name. The login and sign-up answers carry the same `user`.
+    """
     return service.current_user(principal)
