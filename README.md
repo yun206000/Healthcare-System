@@ -281,7 +281,9 @@ As FR v4 says:
 
 - **Login** (SY-002): `POST /api/auth/login` with a seed account (`admin`, `dr01`, `pt01`, ... password
   `demo1234`) returns the bearer token; `GET /api/auth/me`, `POST /api/auth/logout`. Every attempt is in
-  `GET /api/auth-logs`. The administrator manages accounts at `/api/users`.
+  `GET /api/auth-logs`. The administrator manages accounts at `/api/users`. The user in the login answer
+  and in `/api/auth/me` has `full_name`, the name on the linked patient, doctor or crew record (null for
+  admin and custodian), so the top bar can show it: a crew member cannot read crew records.
 - **Create an account** (PAT-001, DM-008): a new patient reads the newest notice
   (`GET /api/privacy-notices`), then posts the form to `POST /api/auth/sign-up` (username, password,
   name, birth date, optional contact details and home location, and the notice version). The answer is

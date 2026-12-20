@@ -55,7 +55,9 @@ def test_a_patient_signs_up_and_is_signed_in(client: TestClient, db: Session) ->
     patient_id = user["patient_id"]
 
     headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
-    assert client.get("/api/auth/me", headers=headers).json()["patient_id"] == patient_id
+    assert user["full_name"] == body["full_name"]
+    me = client.get("/api/auth/me", headers=headers).json()
+    assert (me["patient_id"], me["full_name"]) == (patient_id, body["full_name"])
     patient = client.get(f"/api/patients/{patient_id}", headers=headers).json()
     assert (patient["full_name"], patient["birth_date"], patient["email"]) == (body["full_name"], "1990-05-01", body["email"])
     assert patient["has_national_id"] is False and patient["identity_verified_at"] is None  # RD-004 checks it later

@@ -81,15 +81,35 @@ def test_login_issues_a_working_token_and_logs_it(client: TestClient, accounts: 
         "patient_id": accounts.ids["patient"],
         "doctor_id": None,
         "crew_member_id": None,
+        "full_name": "Login Patient",
     }
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {body['access_token']}"})
-    assert me.status_code == 200 and me.json()["user_id"] == accounts.ids["patient_user"]
+    assert me.status_code == 200 and me.json() == body["user"]
     assert auth_events(db, accounts.name("patient")) == [("login", accounts.ids["patient_user"])]
     stored = db.execute(
         text("SELECT count(*) FROM auth_session WHERE user_id = :u AND revoked_at IS NULL"),
         {"u": accounts.ids["patient_user"]},
     ).scalar_one()
     assert stored == 1
+
+
+def test_me_gives_the_name_of_the_linked_record(client: TestClient, accounts: Accounts, db: Session) -> None:
+    """A crew member may not read crew records, so /api/auth/me carries the name for the top bar; admin has none."""
+    crew = db.execute(text(
+        "INSERT INTO crew_member (full_name, role) VALUES ('Crew Login', 'nurse') RETURNING crew_member_id")).scalar_one()
+    db.execute(text("INSERT INTO app_user (username, password_hash, role, crew_member_id) VALUES (:u, :h, 'crew', :c)"),
+               {"u": accounts.name("crew"), "h": hash_password(PASSWORD), "c": crew})
+    db.commit()
+    response = login(client, accounts.name("crew"))
+    assert response.status_code == 200, response.text
+    assert (response.json()["user"]["crew_member_id"], response.json()["user"]["full_name"]) == (crew, "Crew Login")
+    headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+    me = client.get("/api/auth/me", headers=headers).json()
+    assert (me["role"], me["crew_member_id"], me["full_name"]) == ("crew", crew, "Crew Login")
+    assert client.get(f"/api/crew-members/{crew}", headers=headers).status_code == 403   # why the name comes from here
+
+    admin = client.get("/api/auth/me", headers={"Authorization": f"Bearer {login(client, accounts.name('admin')).json()['access_token']}"})
+    assert admin.status_code == 200 and admin.json()["full_name"] is None
 
 
 def test_failed_logins_look_the_same_and_are_logged(client: TestClient, accounts: Accounts, db: Session) -> None:
@@ -178,7 +198,8 @@ def test_admin_creates_accounts_and_resets_passwords(client: TestClient, account
 
     token = login(client, accounts.name("doctor"), "a-new-doctor-password").json()["access_token"]
     doctor = {"Authorization": f"Bearer {token}"}
-    assert client.get("/api/auth/me", headers=doctor).json()["doctor_id"] == accounts.ids["doctor"]
+    me = client.get("/api/auth/me", headers=doctor).json()
+    assert (me["doctor_id"], me["full_name"]) == (accounts.ids["doctor"], "Dr Login")
 
     reset = client.patch(f"/api/users/{doctor_user['user_id']}", headers=admin, json={"password": "another-password-1"})
     assert reset.status_code == 200
